@@ -87,8 +87,7 @@ call_usbd_nb(usbip_stub_dev_t *devstub, PURB purb, cb_urb_done_t cb_urb_done, st
 	irpstack = IoGetNextIrpStackLocation(irp);
 	irpstack->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
 	irpstack->Parameters.DeviceIoControl.IoControlCode = IOCTL_INTERNAL_USB_SUBMIT_URB;
-	irpstack->Parameters.Others.Argument1 = purb;
-	irpstack->Parameters.Others.Argument2 = NULL;
+	USBD_AssignUrbToIoStackLocation(devstub->hUSBD, irpstack, purb);
 	irpstack->DeviceObject = devstub->self;
 
 	IoSetCompletionRoutine(irp, do_safe_completion, safe_completion, TRUE, TRUE, TRUE);
@@ -124,8 +123,7 @@ call_usbd(usbip_stub_dev_t *devstub, PURB purb)
 	}
 
 	irpstack = IoGetNextIrpStackLocation(irp);
-	irpstack->Parameters.Others.Argument1 = purb;
-	irpstack->Parameters.Others.Argument2 = NULL;
+	USBD_AssignUrbToIoStackLocation(devstub->hUSBD, irpstack, purb);
 
 	status = IoCallDriver(devstub->next_stack_dev, irp);
 	if (status == STATUS_PENDING) {
@@ -140,34 +138,54 @@ call_usbd(usbip_stub_dev_t *devstub, PURB purb)
 BOOLEAN
 get_usb_status(usbip_stub_dev_t *devstub, USHORT op, USHORT idx, PVOID buf, PUCHAR plen)
 {
-	URB		Urb = {0};
+	PURB		purb;
+	PUSHORT		data;
 	NTSTATUS	status;
+	BOOLEAN		res = FALSE;
 
-	UsbBuildGetStatusRequest(&Urb, op, idx, buf, NULL, NULL);
-	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status) &&
-	    Urb.UrbControlGetStatusRequest.TransferBufferLength == sizeof(USHORT)) {
-		*plen = (UCHAR)Urb.UrbControlGetStatusRequest.TransferBufferLength;
-		return TRUE;
+	data = ExAllocatePoolWithTag(NonPagedPool, sizeof(USHORT), USBIP_STUB_POOL_TAG);
+	if (data == NULL)
+		return FALSE;
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb))) {
+		ExFreePoolWithTag(data, USBIP_STUB_POOL_TAG);
+		return FALSE;
 	}
-	return FALSE;
+	UsbBuildGetStatusRequest(purb, op, idx, data, NULL, NULL);
+	status = call_usbd(devstub, purb);
+	if (NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) &&
+	    purb->UrbControlGetStatusRequest.TransferBufferLength == sizeof(USHORT)) {
+		RtlCopyMemory(buf, data, sizeof(USHORT));
+		*plen = sizeof(USHORT);
+		res = TRUE;
+	}
+	else
+		DBGE(DBG_GENERAL, "get_usb_status failed: status:0x%08lx usbd:0x%08lx\n",
+		     status, purb->UrbHeader.Status);
+	USBD_UrbFree(devstub->hUSBD, purb);
+	ExFreePoolWithTag(data, USBIP_STUB_POOL_TAG);
+	return res;
 }
 
 BOOLEAN
 get_usb_desc(usbip_stub_dev_t *devstub, UCHAR descType, UCHAR idx, USHORT idLang, PVOID buff, ULONG *pbufflen)
 {
-	URB		Urb = {0};
+	PURB		purb;
 	NTSTATUS	status;
+	BOOLEAN		res;
 
-	UsbBuildGetDescriptorRequest(&Urb, sizeof(struct _URB_CONTROL_DESCRIPTOR_REQUEST), descType, idx, idLang, buff, NULL, *pbufflen, NULL);
-	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status) && Urb.UrbControlDescriptorRequest.TransferBufferLength <= *pbufflen) {
-		*pbufflen = Urb.UrbControlDescriptorRequest.TransferBufferLength;
-		return TRUE;
-	}
-	DBGE(DBG_GENERAL, "get_usb_desc failed: type:%u, index:%u, status:0x%08lx, usbd_status:0x%08lx\n",
-	     descType, idx, status, Urb.UrbHeader.Status);
-	return FALSE;
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb)))
+		return FALSE;
+	UsbBuildGetDescriptorRequest(purb, sizeof(struct _URB_CONTROL_DESCRIPTOR_REQUEST), descType, idx, idLang, buff, NULL, *pbufflen, NULL);
+	status = call_usbd(devstub, purb);
+	res = NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) &&
+	      purb->UrbControlDescriptorRequest.TransferBufferLength <= *pbufflen;
+	if (res)
+		*pbufflen = purb->UrbControlDescriptorRequest.TransferBufferLength;
+	else
+		DBGE(DBG_GENERAL, "get_usb_desc failed: type:%u, index:%u, status:0x%08lx, usbd_status:0x%08lx\n",
+		     descType, idx, status, purb->UrbHeader.Status);
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }
 
 BOOLEAN
@@ -369,79 +387,89 @@ select_usb_intf(usbip_stub_dev_t *devstub, UCHAR intf_num, USHORT alt_setting)
 BOOLEAN
 reset_pipe(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe)
 {
-	URB	urb = {0};
+	PURB	purb;
 	NTSTATUS	status;
+	BOOLEAN	res;
 
-	urb.UrbHeader.Function = URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL;
-	urb.UrbHeader.Length = sizeof(struct _URB_PIPE_REQUEST);
-	urb.UrbPipeRequest.PipeHandle = hPipe;
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb)))
+		return FALSE;
+	purb->UrbHeader.Function = URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL;
+	purb->UrbHeader.Length = sizeof(struct _URB_PIPE_REQUEST);
+	purb->UrbPipeRequest.PipeHandle = hPipe;
 
-	status = call_usbd(devstub, &urb);
-	if (NT_SUCCESS(status) && USBD_SUCCESS(urb.UrbHeader.Status))
-		return TRUE;
-	return FALSE;
+	status = call_usbd(devstub, purb);
+	res = NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status);
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }
 
 int
 set_feature(usbip_stub_dev_t *devstub, USHORT func, USHORT feature, USHORT index)
 {
-	URB	urb = {0};
+	PURB	purb;
 	NTSTATUS	status;
+	int	res;
 
-	urb.UrbHeader.Function = func;
-	urb.UrbHeader.Length = sizeof(struct _URB_CONTROL_FEATURE_REQUEST);
-	urb.UrbControlFeatureRequest.FeatureSelector = feature;
-	urb.UrbControlFeatureRequest.Index = index;
-	/* should be NULL. If not, usbd returns STATUS_INVALID_PARAMETER */
-	urb.UrbControlFeatureRequest.UrbLink = NULL;
-	status = call_usbd(devstub, &urb);
-	if (NT_SUCCESS(status))
-		return 0;
-	/*
-	 * TODO: Only applied to this routine beause it's unclear that the status is
-	 * unsuccessful when a device is stalled.
-	 */
-	if (status == STATUS_UNSUCCESSFUL && urb.UrbHeader.Status == USBD_STATUS_STALL_PID)
-		return to_usbip_status(urb.UrbHeader.Status);
-	return -1;
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb)))
+		return -12;
+	purb->UrbHeader.Function = func;
+	purb->UrbHeader.Length = sizeof(struct _URB_CONTROL_FEATURE_REQUEST);
+	purb->UrbControlFeatureRequest.FeatureSelector = feature;
+	purb->UrbControlFeatureRequest.Index = index;
+	purb->UrbControlFeatureRequest.UrbLink = NULL;
+	status = call_usbd(devstub, purb);
+	res = NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) ? 0 :
+	      (USBD_SUCCESS(purb->UrbHeader.Status) ? -1 : to_usbip_status(purb->UrbHeader.Status));
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }
 
 int
 submit_class_vendor_req(usbip_stub_dev_t *devstub, BOOLEAN is_in, USHORT cmd, UCHAR reservedBits, UCHAR request, USHORT value, USHORT index, PVOID data, PULONG plen)
 {
-	URB		Urb = {0};
+	PURB		purb;
 	ULONG		flags = 0;
 	NTSTATUS	status;
+	int		res;
 
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb)))
+		return -12;
 	if (is_in)
-		flags |= USBD_TRANSFER_DIRECTION_IN;
-	UsbBuildVendorRequest(&Urb, cmd, sizeof(struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST), flags, reservedBits, request, value, index, data, NULL, *plen, NULL);
-	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status)) {
-		*plen = Urb.UrbControlVendorClassRequest.TransferBufferLength;
-		return 0;
+		flags |= USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
+	UsbBuildVendorRequest(purb, cmd, sizeof(struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST), flags, reservedBits, request, value, index, data, NULL, *plen, NULL);
+	status = call_usbd(devstub, purb);
+	if (NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) &&
+	    purb->UrbControlVendorClassRequest.TransferBufferLength <= *plen) {
+		*plen = purb->UrbControlVendorClassRequest.TransferBufferLength;
+		res = 0;
 	}
-	/*
-	 * TODO: apply STALL error like as set_feature.
-	 * Should be checked that this error might be better handled in call_usbd().
-	 */
-	if (status == STATUS_UNSUCCESSFUL && Urb.UrbHeader.Status == USBD_STATUS_STALL_PID)
-		return to_usbip_status(Urb.UrbHeader.Status);
-	return -1;
+	else {
+		DBGE(DBG_GENERAL, "class/vendor failed: request:%02x status:0x%08lx usbd:0x%08lx\n",
+		     request, status, purb->UrbHeader.Status);
+		res = USBD_SUCCESS(purb->UrbHeader.Status) ? -1 : to_usbip_status(purb->UrbHeader.Status);
+	}
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }
 
 static void
 done_bulk_intr_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, stub_res_t *sres)
 {
+	struct _URB_BULK_OR_INTERRUPT_TRANSFER *transfer = &purb->UrbBulkOrInterruptTransfer;
+
 	DBGI(DBG_GENERAL, "done_bulk_intr_transfer: sres:%s,status:%s,usbd_status:%s\n",
 		dbg_stub_res(sres, devstub), dbg_ntstatus(status), dbg_usbd_status(purb->UrbHeader.Status));
+
+	if (!(transfer->TransferFlags & USBD_TRANSFER_DIRECTION_IN) && transfer->TransferBuffer != NULL)
+		ExFreePoolWithTag(transfer->TransferBuffer, USBIP_STUB_POOL_TAG);
 
 	if (status == STATUS_CANCELLED) {
 		/* cancelled. just drop it */
 		free_stub_res(sres);
 	}
 	else {
-		if (NT_SUCCESS(status)) {
+		if (NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) &&
+		    transfer->TransferBufferLength <= (ULONG)sres->header.u.ret_submit.actual_length) {
 			if (sres->data != NULL)
 				sres->data_len = purb->UrbBulkOrInterruptTransfer.TransferBufferLength;
 			sres->header.u.ret_submit.actual_length = purb->UrbBulkOrInterruptTransfer.TransferBufferLength;
@@ -449,35 +477,50 @@ done_bulk_intr_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, s
 		else {
 			sres->data_len = 0;
 			sres->header.u.ret_submit.actual_length = 0;
-			sres->header.u.ret_submit.status = to_usbip_status(purb->UrbHeader.Status);
+			sres->header.u.ret_submit.status = USBD_SUCCESS(purb->UrbHeader.Status) ?
+				-1 : to_usbip_status(purb->UrbHeader.Status);
+			DBGE(DBG_GENERAL, "bulk/interrupt failed: seq:%u ntstatus:0x%08lx usbd:0x%08lx\n",
+			     sres->header.base.seqnum, status, purb->UrbHeader.Status);
 		}
 		reply_stub_req(devstub, sres);
 	}
-	ExFreePoolWithTag(purb, USBIP_STUB_POOL_TAG);
+	USBD_UrbFree(devstub->hUSBD, purb);
 }
 
 NTSTATUS
 submit_bulk_intr_transfer(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe, unsigned long seqnum, PVOID data, ULONG datalen, BOOLEAN is_in)
 {
 	PURB		purb;
-	ULONG		flags = USBD_SHORT_TRANSFER_OK;
+	ULONG		flags = 0;
 	stub_res_t	*sres;
+	NTSTATUS	status;
 
-	purb = ExAllocatePoolWithTag(NonPagedPool, sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER), USBIP_STUB_POOL_TAG);
-	if (purb == NULL) {
+	status = USBD_UrbAllocate(devstub->hUSBD, &purb);
+	if (!NT_SUCCESS(status)) {
 		DBGE(DBG_GENERAL, "submit_bulk_intr_transfer: out of memory: urb\n");
-		return STATUS_NO_MEMORY;
+		return status;
 	}
 	if (is_in)
-		flags |= USBD_TRANSFER_DIRECTION_IN;
+		flags |= USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
 	UsbBuildInterruptOrBulkTransferRequest(purb, sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER), hPipe, data, NULL, datalen, flags, NULL);
 	/* actual data length will be set by when urb is completed */
-	sres = create_stub_res(USBIP_RET_SUBMIT, seqnum, 0, is_in ? data: NULL, is_in ? datalen: 0, 0, FALSE);
+	sres = create_stub_res(USBIP_RET_SUBMIT, seqnum, 0, NULL, 0, 0, FALSE);
 	if (sres == NULL) {
-		ExFreePoolWithTag(purb, USBIP_STUB_POOL_TAG);
+		USBD_UrbFree(devstub->hUSBD, purb);
 		return STATUS_UNSUCCESSFUL;
 	}
-	return call_usbd_nb(devstub, purb, done_bulk_intr_transfer, sres);
+	if (is_in) {
+		sres->data = data;
+		sres->data_len = datalen;
+	}
+	sres->header.u.ret_submit.actual_length = datalen;
+	status = call_usbd_nb(devstub, purb, done_bulk_intr_transfer, sres);
+	if (!NT_SUCCESS(status)) {
+		sres->data = NULL;
+		free_stub_res(sres);
+		USBD_UrbFree(devstub->hUSBD, purb);
+	}
+	return status;
 }
 
 static void
@@ -595,25 +638,29 @@ submit_iso_transfer(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe, unsigned 
 BOOLEAN
 submit_control_transfer(usbip_stub_dev_t *devstub, usb_cspkt_t *csp, PVOID data, PULONG pdata_len)
 {
-	struct _URB_CONTROL_TRANSFER	UrbControl;
+	PURB	purb;
+	struct _URB_CONTROL_TRANSFER	*control;
 	ULONG		flags = USBD_DEFAULT_PIPE_TRANSFER;
 	NTSTATUS	status;
+	BOOLEAN		res;
 
+	if (!NT_SUCCESS(USBD_UrbAllocate(devstub->hUSBD, &purb)))
+		return FALSE;
+	control = &purb->UrbControlTransfer;
 	if (CSPKT_DIRECTION(csp))
 		flags |= USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
-	RtlZeroMemory(&UrbControl, sizeof(struct _URB_CONTROL_TRANSFER));
-	UrbControl.Hdr.Function = URB_FUNCTION_CONTROL_TRANSFER;
-	UrbControl.Hdr.Length = sizeof(struct _URB_CONTROL_TRANSFER);
-	RtlCopyMemory(UrbControl.SetupPacket, csp, 8);
-	UrbControl.TransferFlags = flags;
-	UrbControl.TransferBuffer = data;
-	UrbControl.TransferBufferLength = *pdata_len;
+	control->Hdr.Function = URB_FUNCTION_CONTROL_TRANSFER;
+	control->Hdr.Length = sizeof(struct _URB_CONTROL_TRANSFER);
+	RtlCopyMemory(control->SetupPacket, csp, 8);
+	control->TransferFlags = flags;
+	control->TransferBuffer = data;
+	control->TransferBufferLength = *pdata_len;
 
-	status = call_usbd(devstub, (PURB)&UrbControl);
-	if (NT_SUCCESS(status) && USBD_SUCCESS(UrbControl.Hdr.Status) &&
-	    UrbControl.TransferBufferLength <= *pdata_len) {
-		*pdata_len = UrbControl.TransferBufferLength;
-		return TRUE;
-	}
-	return FALSE;
+	status = call_usbd(devstub, purb);
+	res = NT_SUCCESS(status) && USBD_SUCCESS(control->Hdr.Status) &&
+	      control->TransferBufferLength <= *pdata_len;
+	if (res)
+		*pdata_len = control->TransferBufferLength;
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }

@@ -52,12 +52,13 @@ store_urbr_bulk(WDFREQUEST req_read, purb_req_t urbr)
 
 	WdfRequestSetInformation(req_read, sizeof(struct usbip_header));
 
-	if (!in) {
+	if (!in && urb_bi->TransferBufferLength != 0) {
 		if (get_read_payload_length(req_read) >= urb_bi->TransferBufferLength) {
 			PVOID	buf = get_buf(urb_bi->TransferBuffer, urb_bi->TransferBufferMDL);
 			if (buf == NULL)
 				return STATUS_INSUFFICIENT_RESOURCES;
 			RtlCopyMemory(hdr + 1, buf, urb_bi->TransferBufferLength);
+			WdfRequestSetInformation(req_read, sizeof(struct usbip_header) + urb_bi->TransferBufferLength);
 		}
 		else {
 			urbr->ep->vusb->len_sent_partial = sizeof(struct usbip_header);

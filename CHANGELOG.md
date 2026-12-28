@@ -1,5 +1,14 @@
 # 修改说明
 
+## 2026-12-28 · PDC690 MTP Code 10 专项修复
+
+- 现场确认复合设备父节点、ADB 正常，MI_00 MTP 的 WUDFWpdMtp 为 Code 10/0xC000000D；GET_STATUS 请求 17/18 返回 -1，bulk OUT 请求 20 和 interrupt IN 请求 21 等返回 -22。
+- 服务端按 Windows USB 602 客户端契约统一 URB 分配、关联和释放。GET_STATUS 采用非分页缓冲区，专用请求失败时重试真实物理控制请求。
+- 修复异步 bulk OUT 缓冲区生命周期、提交失败时释放逻辑、传输长度及原始 NTSTATUS/USBD_STATUS 诊断。
+- 客户端修复 bulk OUT 完整报文长度、零长度、分段及完成长度校验。
+- 两端 Debug x64 驱动编译、测试签名、客户端 CAT 成员校验通过。客户端 bulk 请求/响应模拟回归通过。实际 PDC690 MTP 启动及通信仍需实机验证。
+
+
 ## 2026-12-28 · USB/IP 0.3.5 Windows 实机验证修复
 
 ### 修复内容

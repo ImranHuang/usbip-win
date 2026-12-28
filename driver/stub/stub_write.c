@@ -55,6 +55,21 @@ process_get_status(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t *
 	}
 	if (get_usb_status(devstub, op, idx, &data, &datalen))
 		reply_stub_req_data(devstub, seqnum, &data, (int)datalen, TRUE);
+	else if (CSPKT_DIRECTION(csp) && csp->wLength == sizeof(USHORT)) {
+		PVOID	buf = ExAllocatePoolWithTag(NonPagedPool, sizeof(USHORT), USBIP_STUB_POOL_TAG);
+		ULONG	len = sizeof(USHORT);
+
+		/* Some stacks reject the specialized status URB. Retry the same
+		 * read-only setup packet on the physical control endpoint. */
+		if (buf != NULL && submit_control_transfer(devstub, csp, buf, &len) &&
+		    len == sizeof(USHORT))
+			reply_stub_req_data(devstub, seqnum, buf, len, FALSE);
+		else {
+			if (buf != NULL)
+				ExFreePoolWithTag(buf, USBIP_STUB_POOL_TAG);
+			reply_stub_req_err(devstub, USBIP_RET_SUBMIT, seqnum, -1);
+		}
+	}
 	else
 		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, seqnum, -1);
 }
@@ -312,22 +327,22 @@ process_bulk_intr_transfer(usbip_stub_dev_t *devstub, PUSBD_PIPE_INFORMATION inf
 
 	datalen = (ULONG)hdr->u.cmd_submit.transfer_buffer_length;
 	is_in = hdr->base.direction ? TRUE : FALSE;
-	if (is_in) {
+	data = NULL;
+	if (datalen != 0) {
 		data = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)datalen, USBIP_STUB_POOL_TAG);
 		if (data == NULL) {
 			DBGE(DBG_GENERAL, "process_bulk_intr_transfer: out of memory\n");
 			reply_stub_req_err(devstub, USBIP_RET_SUBMIT, hdr->base.seqnum, -1);
 			return;
 		}
-	}
-	else {
-		data = (PVOID)(hdr + 1);
+		if (!is_in)
+			RtlCopyMemory(data, hdr + 1, datalen);
 	}
 
 	status = submit_bulk_intr_transfer(devstub, info_pipe->PipeHandle, hdr->base.seqnum, data, datalen, is_in);
-	if (NT_ERROR(status)) {
+	if (!NT_SUCCESS(status)) {
 		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, hdr->base.seqnum, -1);
-		if (is_in)
+		if (data != NULL)
 			ExFreePoolWithTag(data, USBIP_STUB_POOL_TAG);
 	}
 }
@@ -443,9 +458,14 @@ process_reset_pipe(usbip_stub_dev_t *devstub, struct usbip_header *hdr)
 static NTSTATUS
 process_cmd_submit(usbip_stub_dev_t *devstub, PIRP irp, struct usbip_header *hdr)
 {
-	PIO_STACK_LOCATION	irpstack;
+	PIO_STACK_LOCATION	irpstack = IoGetCurrentIrpStackLocation(irp);
+	LONG			length = hdr->u.cmd_submit.transfer_buffer_length;
 
-	if (HDR_IS_CONTROL_TRANSFER(hdr)) {
+	if (length < 0 || (!hdr->base.direction &&
+	    (ULONG)length > irpstack->Parameters.Write.Length - sizeof(*hdr))) {
+		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, hdr->base.seqnum, -22);
+	}
+	else if (HDR_IS_CONTROL_TRANSFER(hdr)) {
 		process_control_transfer(devstub, hdr);
 	}
 	else {
@@ -457,8 +477,6 @@ process_cmd_submit(usbip_stub_dev_t *devstub, PIRP irp, struct usbip_header *hdr
 			process_data_transfer(devstub, hdr);
 		}
 	}
-
-	irpstack = IoGetCurrentIrpStackLocation(irp);
 
 	irp->IoStatus.Information = irpstack->Parameters.Write.Length;
 	irp->IoStatus.Status = STATUS_SUCCESS;
