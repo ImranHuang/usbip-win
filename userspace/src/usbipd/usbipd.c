@@ -203,6 +203,8 @@ main(int argc, char *argv[])
 
 	if (!parse_args(argc, argv))
 		return EXIT_FAILURE;
+	if (usbip_use_debug && GetEnvironmentVariableA("USBIP_TRACE_PDU", NULL, 0) == 0)
+		SetEnvironmentVariableA("USBIP_TRACE_PDU", "1");
 
 	switch (cmd) {
 	case cmd_standalone_mode:

@@ -25,10 +25,12 @@ copy_to_transfer_buffer(PVOID buf_dst, PMDL bufMDL, int dst_len, PVOID src, int 
 {
 	PVOID	buf;
 
-	if (dst_len < src_len) {
+	if (src_len < 0 || dst_len < src_len) {
 		TRE(WRITE, "too small buffer: dest: %d, src: %d\n", dst_len, src_len);
 		return STATUS_INVALID_PARAMETER;
 	}
+	if (src_len == 0)
+		return STATUS_SUCCESS;
 	buf = get_buf(buf_dst, bufMDL);
 	if (buf == NULL)
 		return STATUS_INVALID_PARAMETER;
@@ -98,7 +100,8 @@ handle_urbr_error(purb_req_t urbr, struct usbip_header *hdr)
 	PURB	urb = urbr->u.urb.urb;
 
 	urb->UrbHeader.Status = to_usbd_status(hdr->u.ret_submit.status);
-	if (urb->UrbHeader.Status == USBD_STATUS_STALL_PID) {
+	if (urb->UrbHeader.Status == USBD_STATUS_STALL_PID &&
+	    urbr->ep->addr != USB_DEFAULT_DEVICE_ADDRESS) {
 		/*
 		 * TODO: UDE framework seems to discard URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL.
 		 * For a simple vusb, such the problem was observed by an usb packet monitoring tool.
@@ -119,7 +122,15 @@ fetch_urbr(purb_req_t urbr, struct usbip_header *hdr)
 	TRD(WRITE, "Enter: %!URBR!", urbr);
 
 	if (urbr->type != URBR_TYPE_URB) {
-		status = STATUS_SUCCESS;
+		pctx_vusb_t	vusb = urbr->ep->vusb;
+
+		status = hdr->u.ret_submit.status == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+		if (status == STATUS_SUCCESS) {
+			if (urbr->type == URBR_TYPE_SELECT_CONF)
+				RtlFillMemory(vusb->intf_altsettings, sizeof(vusb->intf_altsettings), 0xff);
+			else if (urbr->type == URBR_TYPE_SELECT_INTF)
+				vusb->intf_altsettings[urbr->u.intf.intf_num] = urbr->u.intf.alt_setting;
+		}
 	}
 	else {
 		if (hdr->u.ret_submit.status != 0)

@@ -140,12 +140,13 @@ call_usbd(usbip_stub_dev_t *devstub, PURB purb)
 BOOLEAN
 get_usb_status(usbip_stub_dev_t *devstub, USHORT op, USHORT idx, PVOID buf, PUCHAR plen)
 {
-	URB		Urb;
+	URB		Urb = {0};
 	NTSTATUS	status;
 
 	UsbBuildGetStatusRequest(&Urb, op, idx, buf, NULL, NULL);
 	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status)) {
+	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status) &&
+	    Urb.UrbControlGetStatusRequest.TransferBufferLength == sizeof(USHORT)) {
 		*plen = (UCHAR)Urb.UrbControlGetStatusRequest.TransferBufferLength;
 		return TRUE;
 	}
@@ -155,15 +156,17 @@ get_usb_status(usbip_stub_dev_t *devstub, USHORT op, USHORT idx, PVOID buf, PUCH
 BOOLEAN
 get_usb_desc(usbip_stub_dev_t *devstub, UCHAR descType, UCHAR idx, USHORT idLang, PVOID buff, ULONG *pbufflen)
 {
-	URB		Urb;
+	URB		Urb = {0};
 	NTSTATUS	status;
 
 	UsbBuildGetDescriptorRequest(&Urb, sizeof(struct _URB_CONTROL_DESCRIPTOR_REQUEST), descType, idx, idLang, buff, NULL, *pbufflen, NULL);
 	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status)) {
+	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status) && Urb.UrbControlDescriptorRequest.TransferBufferLength <= *pbufflen) {
 		*pbufflen = Urb.UrbControlDescriptorRequest.TransferBufferLength;
 		return TRUE;
 	}
+	DBGE(DBG_GENERAL, "get_usb_desc failed: type:%u, index:%u, status:0x%08lx, usbd_status:0x%08lx\n",
+	     descType, idx, status, Urb.UrbHeader.Status);
 	return FALSE;
 }
 
@@ -171,7 +174,14 @@ BOOLEAN
 get_usb_device_desc(usbip_stub_dev_t* devstub, PUSB_DEVICE_DESCRIPTOR pdesc)
 {
 	ULONG	len = sizeof(USB_DEVICE_DESCRIPTOR);
-	return get_usb_desc(devstub, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0, pdesc, &len);
+	if (!get_usb_desc(devstub, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0, pdesc, &len))
+		return FALSE;
+	if (len != sizeof(USB_DEVICE_DESCRIPTOR) || pdesc->bLength != sizeof(USB_DEVICE_DESCRIPTOR) ||
+	    pdesc->bDescriptorType != USB_DEVICE_DESCRIPTOR_TYPE) {
+		DBGE(DBG_GENERAL, "invalid USB device descriptor: length:%lu\n", len);
+		return FALSE;
+	}
+	return TRUE;
 }
 
 static INT
@@ -187,7 +197,9 @@ find_usb_dsc_conf(usbip_stub_dev_t *devstub, UCHAR bVal, PUSB_CONFIGURATION_DESC
 	for (i = 0; i < DevDesc.bNumConfigurations; i++) {
 		ULONG	len = sizeof(USB_CONFIGURATION_DESCRIPTOR);
 		if (get_usb_desc(devstub, USB_CONFIGURATION_DESCRIPTOR_TYPE, i, 0, dsc_conf, &len)) {
-			if (dsc_conf->bConfigurationValue == bVal)
+			if (len == sizeof(USB_CONFIGURATION_DESCRIPTOR) && dsc_conf->bLength == sizeof(USB_CONFIGURATION_DESCRIPTOR) &&
+			    dsc_conf->bDescriptorType == USB_CONFIGURATION_DESCRIPTOR_TYPE && dsc_conf->wTotalLength >= len &&
+			    dsc_conf->bConfigurationValue == bVal)
 				return i;
 		}
 	}
@@ -211,7 +223,8 @@ get_usb_dsc_conf(usbip_stub_dev_t *devstub, UCHAR bVal)
 		return NULL;
 
 	len = ConfDesc.wTotalLength;
-	if (!get_usb_desc(devstub, USB_CONFIGURATION_DESCRIPTOR_TYPE, (UCHAR)iConfiguration, 0, dsc_conf, &len)) {
+	if (!get_usb_desc(devstub, USB_CONFIGURATION_DESCRIPTOR_TYPE, (UCHAR)iConfiguration, 0, dsc_conf, &len) ||
+	    len != ConfDesc.wTotalLength || dsc_conf->wTotalLength != len) {
 		ExFreePoolWithTag(dsc_conf, USBIP_STUB_POOL_TAG);
 		return NULL;
 	}
@@ -222,6 +235,7 @@ static PUSBD_INTERFACE_LIST_ENTRY
 build_default_intf_list(PUSB_CONFIGURATION_DESCRIPTOR dsc_conf)
 {
 	PUSBD_INTERFACE_LIST_ENTRY	pintf_list;
+	PVOID	start = dsc_conf;
 	int	size;
 	unsigned	i;
 
@@ -234,10 +248,17 @@ build_default_intf_list(PUSB_CONFIGURATION_DESCRIPTOR dsc_conf)
 
 	for (i = 0; i < dsc_conf->bNumInterfaces; i++) {
 		PUSB_INTERFACE_DESCRIPTOR	dsc_intf;
-		dsc_intf = dsc_find_intf(dsc_conf, (UCHAR)i, 0);
-		if (dsc_intf == NULL)
-			break;
+
+		/* Interface numbers are device-defined and may be non-contiguous. */
+		dsc_intf = NULL;
+		if ((PUCHAR)start < (PUCHAR)dsc_conf + dsc_conf->wTotalLength)
+			dsc_intf = USBD_ParseConfigurationDescriptorEx(dsc_conf, start, -1, 0, -1, -1, -1);
+		if (dsc_intf == NULL) {
+			ExFreePoolWithTag(pintf_list, USBIP_STUB_POOL_TAG);
+			return NULL;
+		}
 		pintf_list[i].InterfaceDescriptor = dsc_intf;
+		start = NEXT_DESC(dsc_intf);
 	}
 	return pintf_list;
 }
@@ -250,6 +271,24 @@ select_usb_conf(usbip_stub_dev_t *devstub, USHORT bVal)
 	PUSBD_INTERFACE_LIST_ENTRY	pintf_list;
 	NTSTATUS	status;
 	struct _URB_SELECT_CONFIGURATION	*purb_selc;
+	if (bVal == 0) {
+		status = USBD_UrbAllocate(devstub->hUSBD, &purb);
+		if (!NT_SUCCESS(status))
+			return FALSE;
+		UsbBuildSelectConfigurationRequest(purb, sizeof(struct _URB_SELECT_CONFIGURATION), NULL);
+		status = call_usbd(devstub, purb);
+		if (NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status)) {
+			free_devconf(devstub->devconf);
+			devstub->devconf = NULL;
+		}
+		else {
+			status = STATUS_UNSUCCESSFUL;
+		}
+		USBD_UrbFree(devstub->hUSBD, purb);
+		return NT_SUCCESS(status);
+	}
+	if (bVal > MAXUCHAR)
+		return FALSE;
 	
 	dsc_conf = get_usb_dsc_conf(devstub, (UCHAR)bVal);
 	if (dsc_conf == NULL) {
@@ -259,13 +298,13 @@ select_usb_conf(usbip_stub_dev_t *devstub, USHORT bVal)
 
 	pintf_list = build_default_intf_list(dsc_conf);
 	if (pintf_list == NULL) {
-		DBGE(DBG_GENERAL, "select_usb_conf: out of memory: pintf_list\n");
+		DBGE(DBG_GENERAL, "select_usb_conf: failed to build interface list\n");
 		ExFreePoolWithTag(dsc_conf, USBIP_STUB_POOL_TAG);
 		return FALSE;
 	}
 
 	status = USBD_SelectConfigUrbAllocateAndBuild(devstub->hUSBD, dsc_conf, pintf_list, &purb);
-	if (NT_ERROR(status)) {
+	if (!NT_SUCCESS(status)) {
 		DBGE(DBG_GENERAL, "select_usb_conf: failed to selectConfigUrb: %s\n", dbg_ntstatus(status));
 		ExFreePoolWithTag(pintf_list, USBIP_STUB_POOL_TAG);
 		ExFreePoolWithTag(dsc_conf, USBIP_STUB_POOL_TAG);
@@ -273,7 +312,7 @@ select_usb_conf(usbip_stub_dev_t *devstub, USHORT bVal)
 	}
 
 	status = call_usbd(devstub, purb);
-	if (NT_ERROR(status)) {
+	if (!NT_SUCCESS(status) || !USBD_SUCCESS(purb->UrbHeader.Status)) {
 		DBGI(DBG_GENERAL, "select_usb_conf: failed to select configuration: %s\n", dbg_devstub(devstub));
 		USBD_UrbFree(devstub->hUSBD, purb);
 		ExFreePoolWithTag(pintf_list, USBIP_STUB_POOL_TAG);
@@ -290,63 +329,47 @@ select_usb_conf(usbip_stub_dev_t *devstub, USHORT bVal)
 	USBD_UrbFree(devstub->hUSBD, purb);
 	ExFreePoolWithTag(pintf_list, USBIP_STUB_POOL_TAG);
 	ExFreePoolWithTag(dsc_conf, USBIP_STUB_POOL_TAG);
-	return TRUE;
+	return devstub->devconf != NULL;
 }
 
 BOOLEAN
 select_usb_intf(usbip_stub_dev_t *devstub, UCHAR intf_num, USHORT alt_setting)
 {
 	PURB	purb;
-	struct _URB_SELECT_INTERFACE	*purb_seli;
-	USHORT	info_intf_size;
-	ULONG	len_urb;
+	PUSB_INTERFACE_DESCRIPTOR	dsc_intf;
+	USBD_INTERFACE_LIST_ENTRY	intf = {0};
 	NTSTATUS	status;
+	BOOLEAN	res;
 
 	if (devstub->devconf == NULL) {
 		DBGW(DBG_GENERAL, "select_usb_intf: empty devconf: num: %hhu, alt:%hu\n", intf_num, alt_setting);
 		return FALSE;
 	}
 
-	PUSB_INTERFACE_DESCRIPTOR	dsc_intf = dsc_find_intf(devstub->devconf->dsc_conf, intf_num, alt_setting);
+	dsc_intf = dsc_find_intf(devstub->devconf->dsc_conf, intf_num, alt_setting);
 	if (dsc_intf == NULL) {
 		DBGW(DBG_GENERAL, "select_usb_intf: empty dsc_intf: num: %hhu, alt:%hu\n", intf_num, alt_setting);
 		return FALSE;
 	}
 
-	info_intf_size = get_info_intf_size(devstub->devconf, intf_num, alt_setting);
-	if (info_intf_size == 0) {
-		DBGW(DBG_GENERAL, "select_usb_intf: non-existent interface: num: %hhu, alt:%hu\n", intf_num, alt_setting);
+	intf.InterfaceDescriptor = dsc_intf;
+	status = USBD_SelectInterfaceUrbAllocateAndBuild(devstub->hUSBD, devstub->devconf->hConf, &intf, &purb);
+	if (!NT_SUCCESS(status)) {
+		DBGE(DBG_GENERAL, "select_usb_intf: failed to build URB: %s\n", dbg_ntstatus(status));
 		return FALSE;
 	}
-
-	len_urb = sizeof(struct _URB_SELECT_INTERFACE) - sizeof(USBD_INTERFACE_INFORMATION) + info_intf_size;
-	purb = (PURB)ExAllocatePoolWithTag(NonPagedPool, len_urb, USBIP_STUB_POOL_TAG);
-	if (purb == NULL) {
-		DBGE(DBG_GENERAL, "select_usb_intf: out of memory\n");
-		return FALSE;
-	}
-	UsbBuildSelectInterfaceRequest(purb, (USHORT)len_urb, devstub->devconf->hConf, intf_num, (UCHAR)alt_setting);
-	purb_seli = &purb->UrbSelectInterface;
-	memset(&purb_seli->Interface.Pipes, 0, sizeof(USBD_PIPE_INFORMATION)*dsc_intf->bNumEndpoints);
-
-	purb_seli->Interface.Class = dsc_intf->bInterfaceClass;
-	purb_seli->Interface.SubClass = dsc_intf->bInterfaceSubClass;
-	purb_seli->Interface.Protocol = dsc_intf->bInterfaceProtocol;
-	purb_seli->Interface.NumberOfPipes = dsc_intf->bNumEndpoints;
 
 	status = call_usbd(devstub, purb);
-	ExFreePoolWithTag(purb, USBIP_STUB_POOL_TAG);
-	if (NT_SUCCESS(status)) {
-		update_devconf(devstub->devconf, &purb_seli->Interface);
-		return TRUE;
-	}
-	return FALSE;
+	res = NT_SUCCESS(status) && USBD_SUCCESS(purb->UrbHeader.Status) &&
+	      update_devconf(devstub->devconf, intf.Interface);
+	USBD_UrbFree(devstub->hUSBD, purb);
+	return res;
 }
 
 BOOLEAN
 reset_pipe(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe)
 {
-	URB	urb;
+	URB	urb = {0};
 	NTSTATUS	status;
 
 	urb.UrbHeader.Function = URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL;
@@ -354,7 +377,7 @@ reset_pipe(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe)
 	urb.UrbPipeRequest.PipeHandle = hPipe;
 
 	status = call_usbd(devstub, &urb);
-	if (NT_SUCCESS(status))
+	if (NT_SUCCESS(status) && USBD_SUCCESS(urb.UrbHeader.Status))
 		return TRUE;
 	return FALSE;
 }
@@ -362,7 +385,7 @@ reset_pipe(usbip_stub_dev_t *devstub, USBD_PIPE_HANDLE hPipe)
 int
 set_feature(usbip_stub_dev_t *devstub, USHORT func, USHORT feature, USHORT index)
 {
-	URB	urb;
+	URB	urb = {0};
 	NTSTATUS	status;
 
 	urb.UrbHeader.Function = func;
@@ -386,7 +409,7 @@ set_feature(usbip_stub_dev_t *devstub, USHORT func, USHORT feature, USHORT index
 int
 submit_class_vendor_req(usbip_stub_dev_t *devstub, BOOLEAN is_in, USHORT cmd, UCHAR reservedBits, UCHAR request, USHORT value, USHORT index, PVOID data, PULONG plen)
 {
-	URB		Urb;
+	URB		Urb = {0};
 	ULONG		flags = 0;
 	NTSTATUS	status;
 
@@ -394,7 +417,7 @@ submit_class_vendor_req(usbip_stub_dev_t *devstub, BOOLEAN is_in, USHORT cmd, UC
 		flags |= USBD_TRANSFER_DIRECTION_IN;
 	UsbBuildVendorRequest(&Urb, cmd, sizeof(struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST), flags, reservedBits, request, value, index, data, NULL, *plen, NULL);
 	status = call_usbd(devstub, &Urb);
-	if (NT_SUCCESS(status)) {
+	if (NT_SUCCESS(status) && USBD_SUCCESS(Urb.UrbHeader.Status)) {
 		*plen = Urb.UrbControlVendorClassRequest.TransferBufferLength;
 		return 0;
 	}
@@ -577,7 +600,7 @@ submit_control_transfer(usbip_stub_dev_t *devstub, usb_cspkt_t *csp, PVOID data,
 	NTSTATUS	status;
 
 	if (CSPKT_DIRECTION(csp))
-		flags |= USBD_TRANSFER_DIRECTION_IN;
+		flags |= USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
 	RtlZeroMemory(&UrbControl, sizeof(struct _URB_CONTROL_TRANSFER));
 	UrbControl.Hdr.Function = URB_FUNCTION_CONTROL_TRANSFER;
 	UrbControl.Hdr.Length = sizeof(struct _URB_CONTROL_TRANSFER);
@@ -587,7 +610,8 @@ submit_control_transfer(usbip_stub_dev_t *devstub, usb_cspkt_t *csp, PVOID data,
 	UrbControl.TransferBufferLength = *pdata_len;
 
 	status = call_usbd(devstub, (PURB)&UrbControl);
-	if (NT_SUCCESS(status)) {
+	if (NT_SUCCESS(status) && USBD_SUCCESS(UrbControl.Hdr.Status) &&
+	    UrbControl.TransferBufferLength <= *pdata_len) {
 		*pdata_len = UrbControl.TransferBufferLength;
 		return TRUE;
 	}

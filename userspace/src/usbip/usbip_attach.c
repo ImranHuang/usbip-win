@@ -101,6 +101,11 @@ build_pluginfo(SOCKET sockfd, unsigned devid)
 
 	pluginfo->size = pluginfo_size;
 	pluginfo->devid = devid;
+	dbg("device descriptor: bcdUSB=%02x%02x, class=%02x/%02x/%02x, configurations=%u",
+	    pluginfo->dscr_dev[3], pluginfo->dscr_dev[2], pluginfo->dscr_dev[4],
+	    pluginfo->dscr_dev[5], pluginfo->dscr_dev[6], pluginfo->dscr_dev[17]);
+	dbg("configuration descriptor: value=%u, interfaces=%u, length=%u",
+	    pluginfo->dscr_conf[5], pluginfo->dscr_conf[4], conf_dscr_len);
 
 	return pluginfo;
 }
@@ -148,6 +153,9 @@ query_import_device(SOCKET sockfd, const char *busid, HANDLE *phdev, const char 
 				return ERR_NOTEXIST;
 			case ST_DEV_BUSY:
 				return ERR_EXIST;
+			case ST_DEV_ERR:
+				err("remote USB device failed to open or read its descriptor");
+				return ERR_STATUS;
 			default:
 				break;
 			}
@@ -170,6 +178,8 @@ query_import_device(SOCKET sockfd, const char *busid, HANDLE *phdev, const char 
 	}
 
 	devid = reply.udev.busnum << 16 | reply.udev.devnum;
+	dbg("import %s: VID=%04x PID=%04x, speed=%u", busid,
+	    reply.udev.idVendor, reply.udev.idProduct, reply.udev.speed);
 	pluginfo = build_pluginfo(sockfd, devid);
 	if (pluginfo == NULL)
 		return ERR_GENERAL;
@@ -296,6 +306,7 @@ attach_device(const char *host, const char *busid, const char *serial, BOOL ters
 			err("failed to attach");
 			break;
 		}
+		closesocket(sockfd);
 		return 3;
 	}
 

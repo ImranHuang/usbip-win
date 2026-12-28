@@ -373,7 +373,13 @@ store_urb_class_vendor(PIRP irp, PURB urb, struct urb_req *urbr)
 
 	if (!in) {
 		if (get_read_payload_length(irp) >= urb_vc->TransferBufferLength) {
-			RtlCopyMemory(hdr + 1, urb_vc->TransferBuffer, urb_vc->TransferBufferLength);
+			if (urb_vc->TransferBufferLength != 0) {
+				PVOID	buf = get_buf(urb_vc->TransferBuffer, urb_vc->TransferBufferMDL);
+
+				if (buf == NULL)
+					return STATUS_INSUFFICIENT_RESOURCES;
+				RtlCopyMemory(hdr + 1, buf, urb_vc->TransferBufferLength);
+			}
 			irp->IoStatus.Information += urb_vc->TransferBufferLength;
 		}
 		else {

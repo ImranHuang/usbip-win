@@ -59,6 +59,7 @@ extern int usbip_use_stderr;
 extern int usbip_use_debug ;
 
 extern const char	*usbip_progname;
+void usbip_log_message(const char *fmt, ...);
 
 #define pr_fmt(fmt)	"%s: %s: " fmt "\n", usbip_progname
 #define dbg_fmt(fmt)	pr_fmt("%s:%d:[%s] " fmt), "debug",	\
@@ -67,14 +68,14 @@ extern const char	*usbip_progname;
 #define err(fmt, ...)								\
 	do {									\
 		if (usbip_use_stderr) {						\
-			fprintf(stderr, pr_fmt(fmt), "error", ##__VA_ARGS__);	\
+			usbip_log_message(pr_fmt(fmt), "error", ##__VA_ARGS__);	\
 		}								\
 	} while (0)
 
 #define info(fmt, ...)								\
 	do {									\
 		if (usbip_use_stderr) {						\
-			fprintf(stderr, pr_fmt(fmt), "info", ##__VA_ARGS__);	\
+			usbip_log_message(pr_fmt(fmt), "info", ##__VA_ARGS__);	\
 		}								\
 	} while (0)
 
@@ -82,7 +83,7 @@ extern const char	*usbip_progname;
 	do {									\
 		if (usbip_use_debug) {						\
 			if (usbip_use_stderr) {					\
-				fprintf(stderr, dbg_fmt(fmt), ##__VA_ARGS__);	\
+				usbip_log_message(dbg_fmt(fmt), ##__VA_ARGS__);	\
 			}							\
 		}								\
 	} while (0)

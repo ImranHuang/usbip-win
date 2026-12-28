@@ -3,6 +3,8 @@
  */
 
 #include <windows.h>
+#include <stdarg.h>
+#include <stdlib.h>
 
 #include "usbip_common.h"
 #include "names.h"
@@ -14,6 +16,41 @@ const char	*usbip_progname;
 
 int usbip_use_stderr;
 int usbip_use_debug;
+
+void
+usbip_log_message(const char *fmt, ...)
+{
+	va_list	ap;
+	char	*dir, *path;
+	FILE	*fp;
+
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	if (!usbip_use_debug)
+		return;
+
+	dir = get_module_dir();
+	if (dir == NULL)
+		return;
+	if (asprintf(&path, "%s\\usbip-runtime-%lu-%lu.log", dir,
+	    GetCurrentProcessId(), GetCurrentThreadId()) < 0) {
+		free(dir);
+		return;
+	}
+	free(dir);
+	if (fopen_s(&fp, path, "a") == 0) {
+		SYSTEMTIME	now;
+
+		GetLocalTime(&now);
+		fprintf(fp, "%02u:%02u:%02u.%03u ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+		va_start(ap, fmt);
+		vfprintf(fp, fmt, ap);
+		va_end(ap);
+		fclose(fp);
+	}
+	free(path);
+}
 
 struct speed_string {
 	int num;

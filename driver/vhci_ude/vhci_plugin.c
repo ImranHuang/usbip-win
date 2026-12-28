@@ -40,18 +40,7 @@ setup_with_dsc_conf(pctx_vusb_t vusb, PUSB_CONFIGURATION_DESCRIPTOR dsc_conf)
 	}
 
 	RtlCopyMemory(vusb->dsc_conf, dsc_conf, dsc_conf->wTotalLength);
-	if (dsc_conf->bNumInterfaces > 0) {
-		int	i;
-
-		vusb->intf_altsettings = (PSHORT)ExAllocatePoolWithTag(PagedPool, dsc_conf->bNumInterfaces * sizeof(SHORT), VHCI_POOLTAG);
-		if (vusb->intf_altsettings == NULL) {
-			TRE(PLUGIN, "failed to allocate alternative settings for interfaces");
-			return FALSE;
-		}
-
-		for (i = 0; i < dsc_conf->bNumInterfaces; i++)
-			vusb->intf_altsettings[i] = -1;
-	}
+	RtlFillMemory(vusb->intf_altsettings, sizeof(vusb->intf_altsettings), 0xff);
 	vusb->default_conf_value = dsc_conf->bConfigurationValue;
 
 	return TRUE;
@@ -68,7 +57,6 @@ setup_vusb(UDECXUSBDEVICE ude_usbdev, pvhci_pluginfo_t pluginfo)
 	attrs.ParentObject = ude_usbdev;
 
 	vusb->dsc_conf = NULL;
-	vusb->intf_altsettings = NULL;
 	vusb->wserial = NULL;
 
 	status = WdfSpinLockCreate(&attrs, &vusb->spin_lock);
@@ -124,7 +112,8 @@ vusb_d0_entry(_In_ WDFDEVICE hdev, _In_ UDECXUSBDEVICE ude_usbdev)
 
 	TRD(VUSB, "Enter");
 
-	return STATUS_NOT_SUPPORTED;
+	/* Stub keeps the remote link available; resume the logical UDE device. */
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -136,7 +125,8 @@ vusb_d0_exit(_In_ WDFDEVICE hdev, _In_ UDECXUSBDEVICE ude_usbdev, UDECX_USB_DEVI
 
 	TRD(VUSB, "Enter");
 
-	return STATUS_NOT_SUPPORTED;
+	/* No physical link transition is required for a logical UDE suspension. */
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -160,6 +150,8 @@ build_vusb_pdinit(pctx_vhci_t vhci, UDECX_ENDPOINT_TYPE eptype, UDECX_USB_DEVICE
 	UDECX_USB_DEVICE_STATE_CHANGE_CALLBACKS	callbacks;
 
 	pdinit = UdecxUsbDeviceInitAllocate(vhci->hdev);
+	if (pdinit == NULL)
+		return NULL;
 
 	UDECX_USB_DEVICE_CALLBACKS_INIT(&callbacks);
 
@@ -176,21 +168,23 @@ build_vusb_pdinit(pctx_vhci_t vhci, UDECX_ENDPOINT_TYPE eptype, UDECX_USB_DEVICE
 	return pdinit;
 }
 
-static void
+static NTSTATUS
 setup_descriptors(PUDECXUSBDEVICE_INIT pdinit, pvhci_pluginfo_t pluginfo)
 {
 	NTSTATUS	status;
 	USHORT		conf_dscr_fullsize;
 
 	status = UdecxUsbDeviceInitAddDescriptor(pdinit, pluginfo->dscr_dev, 18);
-	if (NT_ERROR(status)) {
+	if (!NT_SUCCESS(status)) {
 		TRW(PLUGIN, "failed to add a device descriptor to device init");
+		return status;
 	}
 	conf_dscr_fullsize = *((PUSHORT)pluginfo->dscr_conf + 1);
 	status = UdecxUsbDeviceInitAddDescriptor(pdinit, pluginfo->dscr_conf, conf_dscr_fullsize);
-	if (NT_ERROR(status)) {
+	if (!NT_SUCCESS(status)) {
 		TRW(PLUGIN, "failed to add a configuration descriptor to device init");
 	}
+	return status;
 }
 
 static VOID
@@ -203,8 +197,6 @@ vusb_cleanup(_In_ WDFOBJECT ude_usbdev)
 	vusb = TO_VUSB(ude_usbdev);
 	if (vusb->dsc_conf != NULL)
 		ExFreePoolWithTag(vusb->dsc_conf, VHCI_POOLTAG);
-	if (vusb->intf_altsettings != NULL)
-		ExFreePoolWithTag(vusb->intf_altsettings, VHCI_POOLTAG);
 	libdrv_free(vusb->wserial);
 }
 
@@ -253,14 +245,15 @@ get_device_speed(pvhci_pluginfo_t pluginfo)
 {
 	unsigned short	bcdUSB = *(unsigned short *)(pluginfo->dscr_dev + 2);
 
-	switch (bcdUSB) {
-	case 0x0100:
+	switch (get_usb_speed(bcdUSB)) {
+	case USB_SPEED_LOW:
 		return UdecxUsbLowSpeed;
-	case 0x0110:
+	case USB_SPEED_FULL:
 		return UdecxUsbFullSpeed;
-	case 0x0200:
+	case USB_SPEED_HIGH:
 		return UdecxUsbHighSpeed;
-	case 0x0300:
+	case USB_SPEED_SUPER:
+	case USB_SPEED_SUPER_PLUS:
 		return UdecxUsbSuperSpeed;
 	default:
 		TRE(PLUGIN, "unknown bcdUSB:%x", (ULONG)bcdUSB);
@@ -272,14 +265,15 @@ static char
 get_free_port(pctx_vhci_t vhci, BOOLEAN is_usb30)
 {
 	ULONG	port_start = is_usb30 ? MAX_HUB_20PORTS: 0;
+	ULONG	port_end = is_usb30 ? vhci->n_max_ports : MAX_HUB_20PORTS;
 	ULONG	i;
 
-	for (i = port_start; i != vhci->n_max_ports; i++) {
+	for (i = port_start; i < port_end; i++) {
 		pctx_vusb_t	vusb = vhci->vusbs[i];
 		if (vusb == NULL)
 			return (CHAR)i;
 	}
-	/* Never happen */
+	/* No free port of the required USB bus type. */
 	return (CHAR)-1;
 }
 
@@ -298,7 +292,13 @@ vusb_plugin(pctx_vhci_t vhci, pvhci_pluginfo_t pluginfo)
 	eptype = get_eptype(pluginfo);
 	speed = get_device_speed(pluginfo);
 	pdinit = build_vusb_pdinit(vhci, eptype, speed);
-	setup_descriptors(pdinit, pluginfo);
+	if (pdinit == NULL)
+		return NULL;
+	status = setup_descriptors(pdinit, pluginfo);
+	if (!NT_SUCCESS(status)) {
+		UdecxUsbDeviceInitFree(pdinit);
+		return NULL;
+	}
 
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, ctx_vusb_t);
 	attrs.EvtCleanupCallback = vusb_cleanup;
@@ -318,7 +318,7 @@ vusb_plugin(pctx_vhci_t vhci, pvhci_pluginfo_t pluginfo)
 
 	UDECX_USB_DEVICE_PLUG_IN_OPTIONS_INIT(&opts);
 	if (speed == UdecxUsbSuperSpeed)
-		opts.Usb30PortNumber = pluginfo->port + 1;
+		opts.Usb30PortNumber = pluginfo->port - MAX_HUB_20PORTS + 1;
 	else
 		opts.Usb20PortNumber = pluginfo->port + 1;
 
@@ -356,6 +356,10 @@ plugin_vusb(pctx_vhci_t vhci, WDFREQUEST req, pvhci_pluginfo_t pluginfo)
 	}
 
 	pluginfo->port = get_free_port(vhci, IS_USB30_PLUGINFO(pluginfo));
+	if (pluginfo->port < 0) {
+		WdfSpinLockRelease(vhci->spin_lock);
+		return STATUS_END_OF_FILE;
+	}
 	/* assign a temporary non-null value indicating on-going vusb allocation */
 	vhci->vusbs[pluginfo->port] = VUSB_CREATING;
 	WdfSpinLockRelease(vhci->spin_lock);
@@ -367,10 +371,10 @@ plugin_vusb(pctx_vhci_t vhci, WDFREQUEST req, pvhci_pluginfo_t pluginfo)
 		pctx_safe_vusb_t	svusb = TO_SAFE_VUSB_FROM_REQ(req);
 
 		svusb->port = pluginfo->port;
+		vhci->n_used_ports++;
 		status = STATUS_SUCCESS;
 	}
 	vhci->vusbs[pluginfo->port] = vusb;
-	vhci->n_used_ports++;
 	WdfSpinLockRelease(vhci->spin_lock);
 
 	if ((vusb != NULL) && (vusb->is_simple_ep_alloc)) {

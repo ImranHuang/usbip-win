@@ -25,26 +25,15 @@
 
 #include "stub_usbd.h"
 #include "stub_devconf.h"
+#include "usb_util.h"
 
 static UCHAR
 get_speed_from_bcdUSB(USHORT bcdUSB)
 {
-	switch (bcdUSB) {
-	case 0x0100:
-		return USB_SPEED_LOW;
-	case 0x0110:
-		return USB_SPEED_FULL;
-	case 0x0200:
-		return USB_SPEED_HIGH;
-	case 0x0250:
-		return USB_SPEED_WIRELESS;
-	case 0x0300:
-		return USB_SPEED_SUPER;
-	case 0x0310:
-		return USB_SPEED_SUPER_PLUS;
-	default:
-		return USB_SPEED_UNKNOWN;
-	}
+	if (bcdUSB == 0x0100 || bcdUSB == 0x0110 ||
+	    (bcdUSB >= 0x0200 && bcdUSB < 0x0400))
+		return (UCHAR)get_usb_speed(bcdUSB);
+	return USB_SPEED_UNKNOWN;
 }
 
 static NTSTATUS
@@ -58,7 +47,9 @@ process_get_devinfo(usbip_stub_dev_t *devstub, IRP *irp)
 
 	outlen = irpStack->Parameters.DeviceIoControl.OutputBufferLength;
 	irp->IoStatus.Information = 0;
-	if (outlen < sizeof(ioctl_usbip_stub_devinfo_t))
+	if (!devstub->is_started)
+		status = STATUS_DEVICE_NOT_READY;
+	else if (outlen < sizeof(ioctl_usbip_stub_devinfo_t))
 		status = STATUS_INVALID_PARAMETER;
 	else {
 		USB_DEVICE_DESCRIPTOR	desc;
@@ -88,7 +79,12 @@ process_get_devinfo(usbip_stub_dev_t *devstub, IRP *irp)
 static NTSTATUS
 process_export(usbip_stub_dev_t *devstub, IRP *irp)
 {
-	UNREFERENCED_PARAMETER(devstub);
+	if (!devstub->is_started) {
+		irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+		irp->IoStatus.Information = 0;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return STATUS_DEVICE_NOT_READY;
+	}
 
 	DBGI(DBG_IOCTL, "exporting: %s\n", dbg_devstub(devstub));
 

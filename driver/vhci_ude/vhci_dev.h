@@ -69,7 +69,7 @@ typedef struct _ctx_vusb
 	/* Full-length configuration descriptor for finding an interface descriptor of EP */
 	PUCHAR		dsc_conf;
 	/* alt settings for interface. use SHORT for treating unassigned case(-1) */
-	PSHORT		intf_altsettings;
+	SHORT		intf_altsettings[MAXUCHAR + 1];
 	/* a first value in configuration descriptor */
 	UCHAR		default_conf_value;
 } ctx_vusb_t, *pctx_vusb_t;

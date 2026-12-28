@@ -47,10 +47,7 @@ walker_edev_list(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t dev
 		dbg("out of memory");
 		return 0;
 	}
-	if (!is_stub_devno(devno))
-		return 0;
-	if (!build_udev(devno, &edev->udev)) {
-		dbg("cannot build usbip dev");
+	if (!build_udev(dev_info, pdev_info_data, devno, &edev->udev)) {
 		free(edev);
 		return 0;
 	}

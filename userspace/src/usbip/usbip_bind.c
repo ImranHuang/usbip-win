@@ -33,25 +33,6 @@ void usbip_bind_usage(void)
 }
 
 static int
-walker_bind(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, void *ctx)
-{
-	devno_t	*pdevno = (devno_t *)ctx;
-
-	if (devno == *pdevno) {
-		int	ret;
-
-		ret = attach_stub_driver(devno);
-		if (ret == 0) {
-			if (!restart_device(dev_info, pdev_info_data))
-				return ERR_DRIVER;
-			return 1;
-		}
-		return ret;
-	}
-	return 0;
-}
-
-static int
 bind_device(const char *busid)
 {
 	unsigned char	devno;
@@ -62,10 +43,9 @@ bind_device(const char *busid)
 		err("invalid bus id: %s", busid);
 		return 1;
 	}
-	rc = traverse_usbdevs(walker_bind, TRUE, (void *)&devno);
-	if (rc != 1) {
+	rc = attach_stub_driver(devno);
+	if (rc != 0) {
 		switch (rc) {
-		case 0:
 		case ERR_NOTEXIST:
 			err("no such device on busid %s", busid);
 			return 2;

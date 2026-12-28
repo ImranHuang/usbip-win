@@ -5,6 +5,7 @@
 
 #include "usbip_proto.h"
 #include "usbip_network.h"
+#include "usbip_util.h"
 
 #define BUFREAD_P(devbuf)	((devbuf)->offp - (devbuf)->offhdr)
 #define BUFREADMAX_P(devbuf)	((devbuf)->bufmaxp - (devbuf)->offp)
@@ -34,12 +35,9 @@ typedef struct _devbuf {
 	HANDLE	hEvent;
 } devbuf_t;
 
-/*
- * Two devbuf's are shared via hEvent, which indicates read or write completion.
- * Such a global variable does not pose a severe limitation.
- * Because userspace binaries(usbip.exe, usbipd.exe) have only a single usbip_forward().
- */
-static HANDLE	hEvent;
+#if defined(_DEBUG) && !defined(DEBUG_PDU)
+#define DEBUG_PDU
+#endif
 
 #ifdef DEBUG_PDU
 #undef USING_STDOUT
@@ -53,8 +51,22 @@ dbg_to_file(char *fmt, ...)
 #ifdef USING_STDOUT
 	fp = stdout;
 #else
-	if (fopen_s(&fp, "debug_pdu.log", "a+") != 0)
+	char	*dir, *path;
+
+	dir = get_module_dir();
+	if (dir == NULL)
 		return;
+	if (asprintf(&path, "%s\\debug_pdu-%lu-%lu.log", dir,
+	    GetCurrentProcessId(), GetCurrentThreadId()) < 0) {
+		free(dir);
+		return;
+	}
+	free(dir);
+	if (fopen_s(&fp, path, "a+") != 0) {
+		free(path);
+		return;
+	}
+	free(path);
 #endif
 	va_start(ap, fmt);
 	vfprintf(fp, fmt, ap);
@@ -116,6 +128,11 @@ dump_iso_pkts(struct usbip_header *hdr)
 static void
 dump_usbip_header(struct usbip_header *hdr)
 {
+	char enabled[2];
+
+	if (GetEnvironmentVariableA("USBIP_TRACE_PDU", enabled, sizeof(enabled)) != 1 || enabled[0] != '1')
+		return;
+
 	dbg_to_file("DUMP: %s,seq:%u,devid:%x,dir:%s,ep:%x\n",
 		dbg_usbip_hdr_cmd(hdr->base.command), hdr->base.seqnum, hdr->base.devid, hdr->base.direction ? "in": "out", hdr->base.ep);
 
@@ -409,7 +426,8 @@ read_completion(DWORD errcode, DWORD nread, LPOVERLAPPED lpOverlapped)
 		if (nread == 0)
 			rbuff->invalid = TRUE;
 	}
-	else if (errcode == ERROR_DEVICE_NOT_CONNECTED) {
+	else {
+		dbg("read completion failed: %s, error 0x%lx", rbuff->desc, errcode);
 		rbuff->invalid = TRUE;
 	}
 	rbuff->in_reading = FALSE;
@@ -477,8 +495,11 @@ write_completion(DWORD errcode, DWORD nwrite, LPOVERLAPPED lpOverlapped)
 
 	SetEvent(wbuff->hEvent);
 
-	if (errcode != 0)
+	if (errcode != 0) {
+		dbg("write completion failed: %s, error 0x%lx", wbuff->desc, errcode);
+		wbuff->invalid = TRUE;
 		return;
+	}
 
 	if (nwrite == 0) {
 		wbuff->invalid = TRUE;
@@ -574,12 +595,13 @@ read_write_dev(devbuf_t *rbuff, devbuf_t *wbuff)
 }
 
 static volatile BOOL	interrupted;
+static HANDLE	client_event;
 
 static void
 signalhandler(int signal)
 {
 	interrupted = TRUE;
-	SetEvent(hEvent);
+	SetEvent(client_event);
 }
 
 void
@@ -589,6 +611,7 @@ usbip_forward(HANDLE hdev_src, HANDLE hdev_dst, BOOL inbound)
 	const char* desc_src, * desc_dst;
 	BOOL	is_req_src;
 	BOOL	swap_req_src, swap_req_dst;
+	HANDLE	hEvent;
 
 	if (inbound) {
 		desc_src = "socket";
@@ -626,9 +649,15 @@ usbip_forward(HANDLE hdev_src, HANDLE hdev_dst, BOOL inbound)
 	buff_src.peer = &buff_dst;
 	buff_dst.peer = &buff_src;
 
-	signal(SIGINT, signalhandler);
+	/* Server forwarding runs concurrently in thread-pool workers. Only the
+	 * standalone client forwarder owns the process-wide signal handler. */
+	if (!inbound) {
+		interrupted = FALSE;
+		client_event = hEvent;
+		signal(SIGINT, signalhandler);
+	}
 
-	while (!interrupted) {
+	while (inbound || !interrupted) {
 		if (!read_write_dev(&buff_src, &buff_dst))
 			break;
 		if (!read_write_dev(&buff_dst, &buff_src))
@@ -644,18 +673,24 @@ usbip_forward(HANDLE hdev_src, HANDLE hdev_dst, BOOL inbound)
 		}
 	}
 
-	if (interrupted) {
-		info("CTRL-C received\n");
+	if (!inbound) {
+		if (interrupted)
+			info("CTRL-C received\n");
+		signal(SIGINT, SIG_DFL);
 	}
-	signal(SIGINT, SIG_DFL);
 
 	if (buff_src.in_reading)
 		CancelIoEx(hdev_src, &buff_src.ovs[0]);
 	if (buff_dst.in_reading)
 		CancelIoEx(hdev_dst, &buff_dst.ovs[0]);
+	if (buff_src.in_writing)
+		CancelIoEx(hdev_src, &buff_src.ovs[1]);
+	if (buff_dst.in_writing)
+		CancelIoEx(hdev_dst, &buff_dst.ovs[1]);
 
 	while (buff_src.in_reading || buff_dst.in_reading || buff_src.in_writing || buff_dst.in_writing) {
 		WaitForSingleObjectEx(hEvent, INFINITE, TRUE);
+		ResetEvent(hEvent);
 	}
 
 	cleanup_devbuf(&buff_src);

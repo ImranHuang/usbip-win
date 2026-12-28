@@ -31,7 +31,7 @@ on_start_complete(DEVICE_OBJECT *devobj, IRP *irp, void *context)
 		IoMarkIrpPending(irp);
 	}
 
-	devstub->is_started = TRUE;
+	devstub->is_started = NT_SUCCESS(irp->IoStatus.Status);
 	unlock_dev_removal(devstub);
 
 	return STATUS_SUCCESS;

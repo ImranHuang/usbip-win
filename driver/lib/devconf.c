@@ -66,6 +66,7 @@ dsc_find_intf_ep(PUSB_CONFIGURATION_DESCRIPTOR dsc_conf, PUSB_INTERFACE_DESCRIPT
 			return NULL;
 		if (dsc_ep->bEndpointAddress == epaddr)
 			return dsc_ep;
+		start = dsc_ep;
 	}
 	return NULL;
 }

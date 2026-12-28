@@ -53,7 +53,8 @@ get_device_path(const char *id_inst)
 	devpath_ctx.id_inst = id_inst;
 	rc = traverse_intfdevs(walker_devpath, &GUID_DEVINTERFACE_STUB_USBIP, &devpath_ctx);
 	if (rc != 1) {
-		dbg("traverse_intfdevs failed, returned: %d", rc);
+		if (rc < 0)
+			dbg("traverse_intfdevs failed, returned: %d", rc);
 		return NULL;
 	}
 
@@ -61,25 +62,37 @@ get_device_path(const char *id_inst)
 }
 
 static BOOL
-get_devinfo(const char *devpath, ioctl_usbip_stub_devinfo_t *devinfo)
+stub_ioctl(HANDLE hdev, DWORD code, void *out, DWORD outlen, DWORD *len)
 {
-	HANDLE	hdev;
+	OVERLAPPED	ov = {0};
+	BOOL	res;
+	DWORD	error;
+
+	ov.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (ov.hEvent == NULL) {
+		dbg("stub_ioctl: cannot create event: 0x%lx", GetLastError());
+		return FALSE;
+	}
+	res = DeviceIoControl(hdev, code, NULL, 0, out, outlen, len, &ov);
+	if (!res && GetLastError() == ERROR_IO_PENDING)
+		res = GetOverlappedResult(hdev, &ov, len, TRUE);
+	error = res ? ERROR_SUCCESS : GetLastError();
+	CloseHandle(ov.hEvent);
+	SetLastError(error);
+	return res;
+}
+
+static BOOL
+get_devinfo(HANDLE hdev, ioctl_usbip_stub_devinfo_t *devinfo)
+{
 	DWORD	len;
 
-	hdev = CreateFile(devpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-	if (hdev == INVALID_HANDLE_VALUE) {
-		dbg("get_devinfo: cannot open device: %s", devpath);
+	if (!stub_ioctl(hdev, IOCTL_USBIP_STUB_GET_DEVINFO, devinfo, sizeof(*devinfo), &len)) {
+		err("get_devinfo: DeviceIoControl failed: err: 0x%lx", GetLastError());
 		return FALSE;
 	}
-	if (!DeviceIoControl(hdev, IOCTL_USBIP_STUB_GET_DEVINFO, NULL, 0, devinfo, sizeof(ioctl_usbip_stub_devinfo_t), &len, NULL)) {
-		dbg("get_devinfo: DeviceIoControl failed: err: 0x%lx", GetLastError());
-		CloseHandle(hdev);
-		return FALSE;
-	}
-	CloseHandle(hdev);
-
 	if (len != sizeof(ioctl_usbip_stub_devinfo_t)) {
-		dbg("get_devinfo: DeviceIoControl failed: invalid size: len: %d", len);
+		err("get_devinfo: DeviceIoControl failed: invalid size: len: %lu", len);
 		return FALSE;
 	}
 
@@ -98,7 +111,7 @@ walker_get_id_inst(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t d
 
 	if (devno == pctx->devno) {
 		pctx->id_inst = get_id_inst(dev_info, pdev_info_data);
-		return 1;
+		return pctx->id_inst != NULL ? 1 : ERR_GENERAL;
 	}
 	return 0;
 }
@@ -124,83 +137,73 @@ get_devpath_from_devno(devno_t devno)
 }
 
 static int
-walker_check_stub(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, void *ctx)
+open_stub_device(devno_t devno, const char *devpath, struct usbip_usb_device *pudev, HANDLE *phdev, BOOL exporting)
 {
-	devno_t	*pdevno = (devno_t *)ctx;
+	HANDLE	hdev;
+	DWORD	len;
+	ioctl_usbip_stub_devinfo_t	devinfo;
 
-	if (*pdevno == devno)
-		return 1;
+	if (devpath == NULL) {
+		return ERR_NOTEXIST;
+	}
+
+	hdev = CreateFile(devpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	if (hdev == INVALID_HANDLE_VALUE) {
+		DWORD	error = GetLastError();
+		dbg("cannot open device: %s, err: 0x%lx", devpath, error);
+		return error == ERROR_SHARING_VIOLATION ? ERR_EXIST : ERR_DRIVER;
+	}
+	if (!get_devinfo(hdev, &devinfo)) {
+		CloseHandle(hdev);
+		return ERR_DRIVER;
+	}
+	memset(pudev, 0, sizeof(struct usbip_usb_device));
+	pudev->busnum = 1;
+	pudev->devnum = (int)devno;
+	snprintf(pudev->path, USBIP_DEV_PATH_MAX, "%s", devpath);
+	snprintf(pudev->busid, USBIP_BUS_ID_SIZE, "1-%hhu", devno);
+	pudev->idVendor = devinfo.vendor;
+	pudev->idProduct = devinfo.product;
+	pudev->speed = devinfo.speed;
+	pudev->bDeviceClass = devinfo.class;
+	pudev->bDeviceSubClass = devinfo.subclass;
+	pudev->bDeviceProtocol = devinfo.protocol;
+
+	if (exporting && !stub_ioctl(hdev, IOCTL_USBIP_STUB_EXPORT, NULL, 0, &len)) {
+		err("cannot export device: err: 0x%lx", GetLastError());
+		CloseHandle(hdev);
+		return ERR_DRIVER;
+	}
+	*phdev = hdev;
 	return 0;
 }
 
 BOOL
-is_stub_devno(devno_t devno)
+build_udev(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, struct usbip_usb_device *pudev)
 {
-	int	rc;
+	HANDLE	hdev;
+	char	*id_inst, *devpath;
+	int	ret;
 
-	rc = traverse_intfdevs(walker_check_stub, &GUID_DEVINTERFACE_STUB_USBIP, &devno);
-	if (rc == 1)
-		return TRUE;
-	return FALSE;
-}
-
-BOOL
-build_udev(devno_t devno, struct usbip_usb_device *pudev)
-{
-	char	*devpath;
-	ioctl_usbip_stub_devinfo_t	Devinfo;
-
-	devpath = get_devpath_from_devno(devno);
-	if (devpath == NULL) {
-		dbg("invalid devno: %hhu. devpath returned %s", devno, devpath);
+	id_inst = get_id_inst(dev_info, pdev_info_data);
+	if (id_inst == NULL)
 		return FALSE;
-	}
-
-	memset(pudev, 0, sizeof(struct usbip_usb_device));
-
-	pudev->busnum = 1;
-	pudev->devnum = (int)devno;
-	snprintf(pudev->path, USBIP_DEV_PATH_MAX, devpath);
-	snprintf(pudev->busid, USBIP_BUS_ID_SIZE, "1-%hhu", devno);
-
-	if (get_devinfo(devpath, &Devinfo)) {
-		pudev->idVendor = Devinfo.vendor;
-		pudev->idProduct = Devinfo.product;
-		pudev->speed = Devinfo.speed;
-		pudev->bDeviceClass = Devinfo.class;
-		pudev->bDeviceSubClass = Devinfo.subclass;
-		pudev->bDeviceProtocol = Devinfo.protocol;
-	}
+	devpath = get_device_path(id_inst);
+	free(id_inst);
+	ret = open_stub_device(devno, devpath, pudev, &hdev, FALSE);
 	free(devpath);
-
+	if (ret < 0)
+		return FALSE;
+	CloseHandle(hdev);
 	return TRUE;
 }
 
-HANDLE
-open_stub_dev(devno_t devno)
+int
+open_stub_dev(devno_t devno, struct usbip_usb_device *pudev, HANDLE *phdev)
 {
-	HANDLE	hdev;
-	char	*devpath;
-	DWORD	len;
+	char	*devpath = get_devpath_from_devno(devno);
+	int	ret = open_stub_device(devno, devpath, pudev, phdev, TRUE);
 
-	devpath = get_devpath_from_devno(devno);
-	if (devpath == NULL) {
-		dbg("invalid devno: %hhu", devno);
-		return INVALID_HANDLE_VALUE;
-	}
-
-	hdev = CreateFile(devpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
 	free(devpath);
-
-	if (hdev == INVALID_HANDLE_VALUE) {
-		dbg("cannot open device: %s", devpath);
-		return INVALID_HANDLE_VALUE;
-	}
-
-	if (!DeviceIoControl(hdev, IOCTL_USBIP_STUB_EXPORT, NULL, 0, NULL, 0, &len, NULL)) {
-		dbg("DeviceIoControl failed: err: 0x%lx", GetLastError());
-		CloseHandle(hdev);
-		return INVALID_HANDLE_VALUE;
-	}
-	return hdev;
+	return ret;
 }

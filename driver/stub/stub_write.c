@@ -77,7 +77,7 @@ process_get_desc(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t *cs
 	}
 
 	len = csp->wLength;
-	if (descType == 0x22) {
+	if (descType == 0x22 || CSPKT_RECIPIENT(csp) != BMREQUEST_TO_DEVICE) {
 		/* NOTE: Try to tweak in a clumsy way.
 		 * Windows gives an USBD_STATUS_STALL_PID for non-designated descriptor
 		 * such as USBHID REPORT. With raw control transfer URB, it has no problem.
@@ -111,8 +111,10 @@ process_clear_feature(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_
 	case BMREQUEST_TO_ENDPOINT:
 		info_pipe = get_info_pipe(devstub->devconf, (UCHAR)csp->wIndex.W);
 		if (info_pipe) {
-			reset_pipe(devstub, info_pipe->PipeHandle);
-			reply_stub_req_hdr(devstub, USBIP_RET_SUBMIT, seqnum);
+			if (reset_pipe(devstub, info_pipe->PipeHandle))
+				reply_stub_req_hdr(devstub, USBIP_RET_SUBMIT, seqnum);
+			else
+				reply_stub_req_err(devstub, USBIP_RET_SUBMIT, seqnum, -32);
 		}
 		else {
 			DBGE(DBG_READWRITE, "clear_feature: no such ep\n");
@@ -195,6 +197,7 @@ process_standard_request(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_csp
 		break;
 	default:
 		DBGE(DBG_READWRITE, "not supported standard request: %s\n", dbg_cspkt_reqtype(CSPKT_REQUEST_TYPE(csp)));
+		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, seqnum, -32);
 		break;
 	}
 }
@@ -252,8 +255,16 @@ process_class_vendor_request(usbip_stub_dev_t *devstub, usb_cspkt_t *csp, struct
 			if (data != NULL)
 				ExFreePoolWithTag(data, USBIP_STUB_POOL_TAG);
 		}
-		else
-			reply_stub_req_hdr(devstub, USBIP_RET_SUBMIT, seqnum);
+		else {
+			stub_res_t	*sres;
+
+			/* OUT completions have a transfer length but carry no payload. */
+			sres = create_stub_res(USBIP_RET_SUBMIT, seqnum, 0, NULL, 0, 0, FALSE);
+			if (sres != NULL) {
+				sres->header.u.ret_submit.actual_length = datalen;
+				reply_stub_req(devstub, sres);
+			}
+		}
 	}
 	else {
 		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, seqnum, res);
@@ -423,7 +434,7 @@ process_reset_pipe(usbip_stub_dev_t *devstub, struct usbip_header *hdr)
 
 	DBGI(DBG_READWRITE, "reset pipe: pipeHandle = %p\n", info_pipe->PipeHandle);
 
-	if (NT_SUCCESS(reset_pipe(devstub, info_pipe->PipeHandle)))
+	if (reset_pipe(devstub, info_pipe->PipeHandle))
 		reply_stub_req_data(devstub, hdr->base.seqnum, NULL, 0, FALSE);
 	else
 		reply_stub_req_err(devstub, USBIP_RET_SUBMIT, hdr->base.seqnum, -8);

@@ -3,6 +3,7 @@
 
 #include "usbip_forward.h"
 #include "usbip_vhci_api.h"
+#include "usbip_common.h"
 
 static HANDLE
 read_handle_value(HANDLE hStdin)
@@ -60,9 +61,16 @@ int APIENTRY
 wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 	 _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
+	char	trace[2];
+
 	UNREFERENCED_PARAMETER(hPrevInstance);
 	UNREFERENCED_PARAMETER(lpCmdLine);
 
+	usbip_progname = "attacher";
+	if (GetEnvironmentVariableA("USBIP_TRACE_PDU", trace, sizeof(trace)) == 1 && trace[0] == '1') {
+		usbip_use_debug = 1;
+		usbip_use_stderr = 1;
+	}
 	if (!setup_forwarder())
 		return 1;
 

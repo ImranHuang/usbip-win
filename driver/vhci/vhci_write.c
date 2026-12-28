@@ -149,8 +149,12 @@ store_urb_control_transfer(PURB urb, struct usbip_header *hdr)
 	struct _URB_CONTROL_TRANSFER	*urb_desc = &urb->UrbControlTransfer;
 	NTSTATUS	status;
 
-	if (urb_desc->TransferBufferLength == 0)
+	if (!(urb_desc->TransferFlags & USBD_TRANSFER_DIRECTION_IN)) {
+		if (hdr->u.ret_submit.actual_length < 0 || (ULONG)hdr->u.ret_submit.actual_length > urb_desc->TransferBufferLength)
+			return STATUS_INVALID_PARAMETER;
+		urb_desc->TransferBufferLength = hdr->u.ret_submit.actual_length;
 		return STATUS_SUCCESS;
+	}
 	status = copy_to_transfer_buffer(urb_desc->TransferBuffer, urb_desc->TransferBufferMDL,
 		urb_desc->TransferBufferLength, hdr + 1, hdr->u.ret_submit.actual_length);
 	if (status == STATUS_SUCCESS)
@@ -164,6 +168,12 @@ store_urb_control_transfer_ex(PURB urb, struct usbip_header* hdr)
 	struct _URB_CONTROL_TRANSFER_EX	*urb_desc = &urb->UrbControlTransferEx;
 	NTSTATUS	status;
 
+	if (!(urb_desc->TransferFlags & USBD_TRANSFER_DIRECTION_IN)) {
+		if (hdr->u.ret_submit.actual_length < 0 || (ULONG)hdr->u.ret_submit.actual_length > urb_desc->TransferBufferLength)
+			return STATUS_INVALID_PARAMETER;
+		urb_desc->TransferBufferLength = hdr->u.ret_submit.actual_length;
+		return STATUS_SUCCESS;
+	}
 	status = copy_to_transfer_buffer(urb_desc->TransferBuffer, urb_desc->TransferBufferMDL,
 		urb_desc->TransferBufferLength, hdr + 1, hdr->u.ret_submit.actual_length);
 	if (status == STATUS_SUCCESS)

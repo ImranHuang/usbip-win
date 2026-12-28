@@ -92,7 +92,13 @@ store_urbr_vendor_class(WDFREQUEST req_read, purb_req_t urbr)
 
 	if (!in) {
 		if (get_read_payload_length(req_read) >= urb_vendor_class->TransferBufferLength) {
-			RtlCopyMemory(hdr + 1, urb_vendor_class->TransferBuffer, urb_vendor_class->TransferBufferLength);
+			if (urb_vendor_class->TransferBufferLength != 0) {
+				PVOID	buf = get_buf(urb_vendor_class->TransferBuffer, urb_vendor_class->TransferBufferMDL);
+
+				if (buf == NULL)
+					return STATUS_INSUFFICIENT_RESOURCES;
+				RtlCopyMemory(hdr + 1, buf, urb_vendor_class->TransferBufferLength);
+			}
 			WdfRequestSetInformation(req_read, sizeof(struct usbip_header) + urb_vendor_class->TransferBufferLength);
 		}
 		else {

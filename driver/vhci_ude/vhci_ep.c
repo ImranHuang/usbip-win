@@ -1,6 +1,7 @@
 #include "vhci_driver.h"
 #include "vhci_ep.tmh"
 #include "devconf.h"
+#include "vhci_urbr.h"
 
 extern WDFQUEUE
 create_queue_ep(pctx_ep_t ep);
@@ -39,10 +40,16 @@ ep_purge(_In_ UDECXUSBENDPOINT ude_ep)
 static VOID
 ep_reset(_In_ UDECXUSBENDPOINT ep, _In_ WDFREQUEST req)
 {
-	UNREFERENCED_PARAMETER(ep);
-	UNREFERENCED_PARAMETER(req);
+	pctx_ep_t	ctx = TO_EP(ep);
+	NTSTATUS	status;
 
-	TRE(VUSB, "Enter");
+	TRD(VUSB, "Reset endpoint: 0x%x", ctx->addr);
+	if (ctx->addr == USB_DEFAULT_DEVICE_ADDRESS)
+		status = STATUS_SUCCESS;
+	else
+		status = submit_req_reset_pipe(ctx, req);
+	if (status != STATUS_PENDING)
+		WdfRequestCompleteWithInformation(req, status, 0);
 }
 
 static void
@@ -188,7 +195,8 @@ set_intf_for_ep(pctx_vusb_t vusb, WDFREQUEST req, PUDECX_ENDPOINTS_CONFIGURE_PAR
 	if (vusb->intf_altsettings[intf_num] == altsetting)
 		return STATUS_SUCCESS;
 
-	vusb->intf_altsettings[intf_num] = altsetting;
+	if (dsc_find_intf((PUSB_CONFIGURATION_DESCRIPTOR)vusb->dsc_conf, intf_num, altsetting) == NULL)
+		return STATUS_INVALID_PARAMETER;
 
 	TRD(VUSB, "SELECT INTERFACE: NUM:%d Alt:%d", intf_num, altsetting);
 

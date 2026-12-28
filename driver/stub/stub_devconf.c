@@ -59,7 +59,10 @@ build_infos_intf(devconf_t *devconf, PUSBD_INTERFACE_LIST_ENTRY pintf_list)
 	unsigned	i;
 
 	for (i = 0; i < devconf->bNumInterfaces; i++) {
-		PUSBD_INTERFACE_INFORMATION	info_intf_copied = dup_info_intf(pintf_list[i].Interface);
+		PUSBD_INTERFACE_INFORMATION	info_intf_copied;
+		if (pintf_list[i].Interface == NULL)
+			return FALSE;
+		info_intf_copied = dup_info_intf(pintf_list[i].Interface);
 		if (info_intf_copied == NULL) {
 			DBGE(DBG_GENERAL, "build_infos_intf: out of memory\n");
 			return FALSE;
@@ -119,15 +122,27 @@ free_devconf(devconf_t *devconf)
 	ExFreePoolWithTag(devconf, USBIP_STUB_POOL_TAG);
 }
 
-void
+BOOLEAN
 update_devconf(devconf_t *devconf, PUSBD_INTERFACE_INFORMATION info_intf)
 {
-	PUSBD_INTERFACE_INFORMATION	info_intf_exist;
+	unsigned	i;
 
-	info_intf_exist = devconf->infos_intf[info_intf->InterfaceNumber];
-	if (info_intf_exist != NULL) 
+	if (info_intf == NULL)
+		return FALSE;
+	for (i = 0; i < devconf->bNumInterfaces; i++) {
+		PUSBD_INTERFACE_INFORMATION	info_intf_exist = devconf->infos_intf[i];
+		PUSBD_INTERFACE_INFORMATION	info_intf_new;
+
+		if (info_intf_exist == NULL || info_intf_exist->InterfaceNumber != info_intf->InterfaceNumber)
+			continue;
+		info_intf_new = dup_info_intf(info_intf);
+		if (info_intf_new == NULL)
+			return FALSE;
+		devconf->infos_intf[i] = info_intf_new;
 		ExFreePoolWithTag(info_intf_exist, USBIP_STUB_POOL_TAG);
-	devconf->infos_intf[info_intf->InterfaceNumber] = dup_info_intf(info_intf);
+		return TRUE;
+	}
+	return FALSE;
 }
 
 PUSBD_PIPE_INFORMATION
@@ -144,17 +159,6 @@ get_intf_info_pipe(PUSBD_INTERFACE_INFORMATION info_intf, UCHAR epaddr)
 	}
 
 	return NULL;
-}
-
-USHORT
-get_info_intf_size(devconf_t *devconf, UCHAR intf_num, USHORT alt_setting)
-{
-	PUSB_INTERFACE_DESCRIPTOR	dsc_intf;
-
-	dsc_intf = dsc_find_intf(devconf->dsc_conf, intf_num, alt_setting);
-	if (dsc_intf == NULL)
-		return 0;
-	return sizeof(USBD_INTERFACE_INFORMATION) + (dsc_intf->bNumEndpoints - 1) * sizeof(USBD_PIPE_INFORMATION);
 }
 
 PUSBD_PIPE_INFORMATION

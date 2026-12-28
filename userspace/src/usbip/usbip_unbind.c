@@ -31,29 +31,6 @@ void usbip_unbind_usage(void)
 	printf("usage: %s", usbip_unbind_usage_string);
 }
 
-static int
-walker_unbind(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, void *ctx)
-{
-	devno_t	*pdevno = (devno_t *)ctx;
-
-	if (devno == *pdevno) {
-		int	ret;
-
-		ret = detach_stub_driver(devno);
-		switch (ret) {
-		case 0:
-			if (!restart_device(dev_info, pdev_info_data))
-				return ERR_DRIVER;
-			return 1;
-		case ERR_NOTEXIST:
-			return ERR_NOTEXIST;
-		default:
-			return ERR_GENERAL;
-		}
-	}
-	return 0;
-}
-
 static int unbind_device(char *busid)
 {
 	unsigned char	devno;
@@ -64,12 +41,11 @@ static int unbind_device(char *busid)
 		err("invalid bus id: %s", busid);
 		return 1;
 	}
-	rc = traverse_usbdevs(walker_unbind, TRUE, (void *)&devno);
-	if (rc != 1) {
+	rc = detach_stub_driver(devno);
+	if (rc != 0) {
 		switch (rc) {
-		case 0:
 		case ERR_NOTEXIST:
-			err("no such device on busid %s", busid);
+			err("no bound device on busid %s", busid);
 			return 2;
 		default:
 			err("failed to unbind device on busid %s", busid);

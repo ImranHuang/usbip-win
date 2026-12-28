@@ -5,7 +5,7 @@
 
 #include "devconf.h"
 
-#define INFO_INTF_SIZE(info_intf)	(sizeof(USBD_INTERFACE_INFORMATION) + ((info_intf)->NumberOfPipes - 1) * sizeof(USBD_PIPE_INFORMATION))
+#define INFO_INTF_SIZE(info_intf)	(FIELD_OFFSET(USBD_INTERFACE_INFORMATION, Pipes) + (info_intf)->NumberOfPipes * sizeof(USBD_PIPE_INFORMATION))
 
 typedef struct {
 	UCHAR	bConfigurationValue;
@@ -17,9 +17,7 @@ typedef struct {
 
 devconf_t *create_devconf(PUSB_CONFIGURATION_DESCRIPTOR dsc_conf, USBD_CONFIGURATION_HANDLE hconf, PUSBD_INTERFACE_LIST_ENTRY pintf_list);
 void free_devconf(devconf_t *devconf);
-void update_devconf(devconf_t *devconf, PUSBD_INTERFACE_INFORMATION info_intf);
-
-USHORT get_info_intf_size(devconf_t *devconf, UCHAR intf_num, USHORT alt_setting);
+BOOLEAN update_devconf(devconf_t *devconf, PUSBD_INTERFACE_INFORMATION info_intf);
 PUSBD_PIPE_INFORMATION get_info_pipe(devconf_t *devconf, UCHAR epaddr);
 
 #ifdef DBG

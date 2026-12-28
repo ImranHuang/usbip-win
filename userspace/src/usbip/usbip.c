@@ -189,6 +189,8 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 	}
+	if (usbip_use_debug && GetEnvironmentVariableA("USBIP_TRACE_PDU", NULL, 0) == 0)
+		SetEnvironmentVariableA("USBIP_TRACE_PDU", "1");
 
 	if (init_socket() < 0) {
 		err("cannot setup windows socket");

@@ -30,14 +30,20 @@ vpdo_select_config(pvpdo_dev_t vpdo, struct _URB_SELECT_CONFIGURATION *urb_selc)
 	else {
 		dsc_conf_new = NULL;
 	}
-	if (dsc_conf_new != NULL && vpdo->dsc_conf != NULL) {
-		ExFreePoolWithTag(vpdo->dsc_conf, USBIP_VHCI_POOL_TAG);
+	if (dsc_conf_new != NULL) {
+		if (vpdo->dsc_conf != NULL)
+			ExFreePoolWithTag(vpdo->dsc_conf, USBIP_VHCI_POOL_TAG);
 		vpdo->dsc_conf = dsc_conf_new;
 	}
 	RtlCopyMemory(vpdo->dsc_conf, dsc_conf, dsc_conf->wTotalLength);
 
 	status = setup_config(vpdo->dsc_conf, &urb_selc->Interface, (PUCHAR)urb_selc + urb_selc->Hdr.Length, vpdo->speed);
 	if (NT_SUCCESS(status)) {
+		PUSB_INTERFACE_DESCRIPTOR	dsc_intf = dsc_find_first_intf(vpdo->dsc_conf);
+		if (dsc_intf != NULL) {
+			vpdo->current_intf_num = dsc_intf->bInterfaceNumber;
+			vpdo->current_intf_alt = dsc_intf->bAlternateSetting;
+		}
 		/* assign meaningless value, handle value is not used */
 		urb_selc->ConfigurationHandle = (USBD_CONFIGURATION_HANDLE)0x12345678;
 	}

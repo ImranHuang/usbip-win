@@ -27,6 +27,9 @@ store_urbr_dscr_dev(WDFREQUEST req_read, purb_req_t urbr)
 	switch (urb_dscr->DescriptorType) {
 	case USB_DEVICE_DESCRIPTOR_TYPE:
 	case USB_CONFIGURATION_DESCRIPTOR_TYPE:
+	case USB_DEVICE_QUALIFIER_DESCRIPTOR_TYPE:
+	case USB_OTHER_SPEED_CONFIGURATION_DESCRIPTOR_TYPE:
+	case USB_BOS_DESCRIPTOR_TYPE:
 		csp->wIndex.W = 0;
 		break;
 	case USB_INTERFACE_DESCRIPTOR_TYPE:
