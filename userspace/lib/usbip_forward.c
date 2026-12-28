@@ -2,6 +2,7 @@
 
 #include <signal.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "usbip_proto.h"
 #include "usbip_network.h"
@@ -13,6 +14,11 @@
 #define BUFHDR_P(devbuf)	((devbuf)->bufp + (devbuf)->offhdr)
 #define BUFCUR_P(devbuf)	((devbuf)->bufp + (devbuf)->offp)
 #define BUFCUR_C(devbuf)	((devbuf)->bufc + (devbuf)->offc)
+
+typedef struct _pending_pdu {
+	UINT32	seqnum, command, direction, unlink_seqnum;
+	struct _pending_pdu *next;
+} pending_pdu_t;
 
 typedef struct _devbuf {
 	const char	*desc;
@@ -30,6 +36,7 @@ typedef struct _devbuf {
 	DWORD	offp, offc;	/* offp: producer offset, offc: consumer offset */
 	DWORD	bufmaxp, bufmaxc;
 	struct _devbuf	*peer;
+	pending_pdu_t	*pending;
 	OVERLAPPED	ovs[2];
 	/* completion event for read or write */
 	HANDLE	hEvent;
@@ -279,57 +286,47 @@ swap_iso_descs_endian(char *buf, int num)
 	}
 }
 
-/*
- * This is a 'usbip_header_basic' cache to hold transfer direction of all
- * OUT CMD_SUBMIT packets. Cache info is used when RET_SUBMIT packets with the
- * same sequence number arrive.
- * The transfer direction, EP address and device ID are not provided in return
- * RET_SUBMIT packets from Linux, when used as an USBIP server.
- *
- * The transfer direction is needed to determine USBIP_RET_SUBMIT packet size
- * in this example:
- * The OUT ISOCHRONOUS transfer sends data buffer and its ISO descriptors towards
- * the device in CMD_SUBMIT packets with 'actual_size' record set to define the
- * data buffer size. However the return RET_SUBMIT packet of the same OUT transfer
- * contain only ISO descriptor and the 'actual_size' is set to the sent size value.
- *
- * Each cache entry may be written or read many times, however the sequence
- * number of a cache entry location is kept until current sequence number of
- * packets increases its value for the number of all cache entries.
- */
-struct usbip_cached_hdr {
-	UINT32 seqnum;
-	// UINT32 devid;
-	UINT32 direction;
-	// UINT32 ep;
-};
-
-#define HDRS_CACHE_SIZE 1024
-static struct usbip_cached_hdr hdrs_cache[HDRS_CACHE_SIZE];
-
-static inline void
-hdrs_cache_insert(struct usbip_header *usbip_hdr)
+/* Outstanding sequence numbers belong to one connection and remain valid
+ * until their corresponding reply or successful UNLINK. */
+static pending_pdu_t **
+find_pending_pdu(devbuf_t *req, UINT32 seqnum)
 {
-	int	idx = usbip_hdr->base.seqnum % HDRS_CACHE_SIZE;
+	pending_pdu_t **entry = &req->pending;
 
-	hdrs_cache[idx].seqnum = usbip_hdr->base.seqnum;
-	hdrs_cache[idx].direction = usbip_hdr->base.direction;
+	while (*entry != NULL && (*entry)->seqnum != seqnum)
+		entry = &(*entry)->next;
+	return entry;
 }
 
-static inline UINT32
-hdrs_cache_direction(struct usbip_header *usbip_hdr)
+static void
+remove_pending_pdu(devbuf_t *req, UINT32 seqnum)
 {
-	int	idx = usbip_hdr->base.seqnum % HDRS_CACHE_SIZE;
+	pending_pdu_t **entry = find_pending_pdu(req, seqnum);
+	pending_pdu_t *removed = *entry;
 
-	if (usbip_hdr->base.seqnum == hdrs_cache[idx].seqnum) {
-		/* Restore packet direction! */
-		usbip_hdr->base.direction = hdrs_cache[idx].direction;
-		return hdrs_cache[idx].direction;
+	if (removed != NULL) {
+		*entry = removed->next;
+		free(removed);
 	}
-	/*
-	 * If not in cache, return what is in the header!
-	 */
-	return usbip_hdr->base.direction;
+}
+
+static BOOL
+record_request(devbuf_t *req, struct usbip_header *hdr)
+{
+	pending_pdu_t *entry;
+
+	if (*find_pending_pdu(req, hdr->base.seqnum) != NULL)
+		return FALSE;
+	entry = malloc(sizeof(*entry));
+	if (entry == NULL)
+		return FALSE;
+	entry->seqnum = hdr->base.seqnum;
+	entry->command = hdr->base.command;
+	entry->direction = hdr->base.direction;
+	entry->unlink_seqnum = entry->command == USBIP_CMD_UNLINK ? hdr->u.cmd_unlink.seqnum : 0;
+	entry->next = req->pending;
+	req->pending = entry;
+	return TRUE;
 }
 
 static int
@@ -338,7 +335,6 @@ get_xfer_len(BOOL is_req, struct usbip_header *hdr)
 	if (is_req) {
 		if (hdr->base.command == USBIP_CMD_UNLINK)
 			return 0;
-		hdrs_cache_insert(hdr);
 		if (hdr->base.direction)
 			return 0;
 		return hdr->u.cmd_submit.transfer_buffer_length;
@@ -346,7 +342,7 @@ get_xfer_len(BOOL is_req, struct usbip_header *hdr)
 	else {
 		if (hdr->base.command == USBIP_RET_UNLINK)
 			return 0;
-		if (hdrs_cache_direction(hdr) == USBIP_DIR_OUT)
+		if (hdr->base.direction == USBIP_DIR_OUT)
 			return 0;
 		return hdr->u.ret_submit.actual_length;
 	}
@@ -355,16 +351,17 @@ get_xfer_len(BOOL is_req, struct usbip_header *hdr)
 static int
 get_iso_len(BOOL is_req, struct usbip_header *hdr)
 {
-	if (is_req) {
-		if (hdr->base.command == USBIP_CMD_UNLINK)
-			return 0;
-		return hdr->u.cmd_submit.number_of_packets * sizeof(struct usbip_iso_packet_descriptor);
-	}
-	else {
-		if (hdr->base.command == USBIP_RET_UNLINK)
-			return 0;
-		return hdr->u.ret_submit.number_of_packets * sizeof(struct usbip_iso_packet_descriptor);
-	}
+	INT32	count;
+
+	if (hdr->base.command == USBIP_CMD_UNLINK || hdr->base.command == USBIP_RET_UNLINK)
+		return 0;
+	count = is_req ? hdr->u.cmd_submit.number_of_packets : hdr->u.ret_submit.number_of_packets;
+	/* Standard non-iso marker is -1; older clients also use zero. */
+	if (count == -1 || count == 0)
+		return 0;
+	if (count < 0 || count > (INT32)(INT_MAX / sizeof(struct usbip_iso_packet_descriptor)))
+		return -1;
+	return count * sizeof(struct usbip_iso_packet_descriptor);
 }
 
 static BOOL
@@ -398,6 +395,7 @@ init_devbuf(devbuf_t *buff, const char *desc, BOOL is_req, BOOL swap_req, HANDLE
 	buff->offc = 0;
 	buff->bufmaxp = 1024;
 	buff->bufmaxc = 0;
+	buff->pending = NULL;
 	buff->hdev = hdev;
 	buff->hEvent = hEvent;
 	if (!setup_rw_overlapped(buff)) {
@@ -410,6 +408,8 @@ init_devbuf(devbuf_t *buff, const char *desc, BOOL is_req, BOOL swap_req, HANDLE
 static void
 cleanup_devbuf(devbuf_t *buff)
 {
+	while (buff->pending != NULL)
+		remove_pending_pdu(buff, buff->pending->seqnum);
 	free(buff->bufp);
 	if (buff->bufp != buff->bufc)
 		free(buff->bufc);
@@ -506,6 +506,11 @@ write_completion(DWORD errcode, DWORD nwrite, LPOVERLAPPED lpOverlapped)
 		return;
 	}
 	rbuff = wbuff->peer;
+	if (!wbuff->swap_req && nwrite != BUFREMAIN_C(rbuff)) {
+		err("partial write to USB/IP driver: %lu of %lu bytes", nwrite, BUFREMAIN_C(rbuff));
+		wbuff->invalid = TRUE;
+		return;
+	}
 	rbuff->offc += nwrite;
 }
 
@@ -533,7 +538,8 @@ static int
 read_dev(devbuf_t *rbuff, BOOL swap_req_write)
 {
 	struct usbip_header	*hdr;
-	unsigned long	xfer_len, iso_len, len_data;
+	int			xfer_len, iso_len;
+	DWORD			len_data;
 
 	if (BUFREAD_P(rbuff) < sizeof(struct usbip_header)) {
 		rbuff->step_reading = 1;
@@ -546,13 +552,34 @@ read_dev(devbuf_t *rbuff, BOOL swap_req_write)
 	if (rbuff->step_reading == 1) {
 		if (rbuff->swap_req)
 			swap_usbip_header_endian(hdr, TRUE);
+		if (rbuff->is_req) {
+			if (hdr->base.command != USBIP_CMD_SUBMIT && hdr->base.command != USBIP_CMD_UNLINK)
+				return -1;
+			if (hdr->base.command == USBIP_CMD_SUBMIT &&
+			    (hdr->base.direction > USBIP_DIR_IN || hdr->u.cmd_submit.transfer_buffer_length < 0))
+				return -1;
+		}
+		else {
+			pending_pdu_t *entry = *find_pending_pdu(rbuff->peer, hdr->base.seqnum);
+
+			if (entry == NULL ||
+			    (hdr->base.command != USBIP_RET_SUBMIT && hdr->base.command != USBIP_RET_UNLINK) ||
+			    (hdr->base.command == USBIP_RET_SUBMIT && entry->command != USBIP_CMD_SUBMIT) ||
+			    (hdr->base.command == USBIP_RET_UNLINK && entry->command != USBIP_CMD_UNLINK)) {
+				err("unexpected USB/IP reply, sequence %u", hdr->base.seqnum);
+				return -1;
+			}
+			hdr->base.direction = entry->direction;
+		}
 		rbuff->step_reading = 2;
 	}
 
 	xfer_len = get_xfer_len(rbuff->is_req, hdr);
 	iso_len = get_iso_len(rbuff->is_req, hdr);
+	if (xfer_len < 0 || iso_len < 0 || (ULONGLONG)xfer_len + iso_len + sizeof(*hdr) > MAXDWORD)
+		return -1;
 
-	len_data = xfer_len + iso_len;
+	len_data = (DWORD)xfer_len + (DWORD)iso_len;
 	if (BUFREAD_P(rbuff) < len_data + sizeof(struct usbip_header)) {
 		DWORD	nmore = (DWORD)(len_data + sizeof(struct usbip_header)) - BUFREAD_P(rbuff);
 
@@ -566,9 +593,23 @@ read_dev(devbuf_t *rbuff, BOOL swap_req_write)
 
 	DBG_USBIP_HEADER(hdr);
 
+	if (rbuff->is_req) {
+		if (!record_request(rbuff, hdr))
+			return -1;
+	}
+	else {
+		pending_pdu_t *entry = *find_pending_pdu(rbuff->peer, hdr->base.seqnum);
+
+		if (entry != NULL && hdr->base.command == USBIP_RET_UNLINK && hdr->u.ret_unlink.status == -104)
+			remove_pending_pdu(rbuff->peer, entry->unlink_seqnum);
+		remove_pending_pdu(rbuff->peer, hdr->base.seqnum);
+	}
+
 	if (swap_req_write) {
 		if (iso_len > 0)
 			swap_iso_descs_endian((char *)(hdr + 1) + xfer_len, hdr->u.ret_submit.number_of_packets);
+		if (!rbuff->is_req)
+			hdr->base.direction = USBIP_DIR_OUT; /* USB/IP wire reply field */
 		swap_usbip_header_endian(hdr, FALSE);
 	}
 
@@ -585,6 +626,13 @@ read_write_dev(devbuf_t *rbuff, devbuf_t *wbuff)
 {
 	int	res;
 
+	/* The driver consumes exactly one PDU per write IRP. Finish forwarding
+	 * this frame before reading the next one (also bounds buffer growth). */
+	if (wbuff->in_writing || BUFREMAIN_C(rbuff) != 0)
+		return write_devbuf(wbuff, rbuff);
+	if (rbuff->offhdr != 0 && !rbuff->in_reading) {
+		rbuff->offp = rbuff->offhdr = rbuff->offc = rbuff->bufmaxc = 0;
+	}
 	if (!rbuff->in_reading) {
 		if ((res = read_dev(rbuff, wbuff->swap_req)) < 0)
 			return FALSE;
@@ -665,9 +713,8 @@ usbip_forward(HANDLE hdev_src, HANDLE hdev_dst, BOOL inbound)
 
 		if (buff_src.invalid || buff_dst.invalid)
 			break;
-		if (buff_src.in_reading && buff_dst.in_reading &&
-			(buff_src.in_writing || BUFREMAIN_C(&buff_dst) == 0) &&
-			(buff_dst.in_writing || BUFREMAIN_C(&buff_src) == 0)) {
+		if ((buff_src.in_reading || buff_dst.in_writing) &&
+		    (buff_dst.in_reading || buff_src.in_writing)) {
 			WaitForSingleObjectEx(hEvent, INFINITE, TRUE);
 			ResetEvent(hEvent);
 		}

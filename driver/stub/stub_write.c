@@ -493,10 +493,10 @@ process_cmd_unlink(usbip_stub_dev_t *devstub, PIRP irp, struct usbip_header *hdr
 	DBGI(DBG_READWRITE, "process_cmd_unlink: enter\n");
 
 	if (cancel_pending_stub_res(devstub, hdr->u.cmd_unlink.seqnum)) {
-		reply_stub_req_hdr(devstub, USBIP_RET_UNLINK, hdr->base.seqnum);
+		reply_stub_req_err(devstub, USBIP_RET_UNLINK, hdr->base.seqnum, -104);
 	}
 	else {
-		reply_stub_req_err(devstub, USBIP_RET_UNLINK, hdr->base.seqnum, -1);
+		reply_stub_req_hdr(devstub, USBIP_RET_UNLINK, hdr->base.seqnum);
 	}
 
 	irpstack = IoGetCurrentIrpStackLocation(irp);

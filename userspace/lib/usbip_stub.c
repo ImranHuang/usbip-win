@@ -238,6 +238,52 @@ open_device_instance(const char *id_inst, PSP_DEVINFO_DATA data)
 }
 
 static BOOL
+installed_stub_matches_package(void)
+{
+	char	system_dir[MAX_PATH], installed[MAX_PATH];
+	char	*dir, *package;
+	HANDLE	ha, hb;
+	BYTE	a[4096], b[4096];
+	DWORD	na, nb;
+	UINT	n;
+	BOOL	match = FALSE;
+
+	dir = get_module_dir();
+	if (dir == NULL)
+		return FALSE;
+	if (asprintf(&package, "%s\\usbip_stub.sys", dir) < 0) {
+		free(dir);
+		return FALSE;
+	}
+	free(dir);
+	n = GetSystemDirectoryA(system_dir, sizeof(system_dir));
+	if (n == 0 || n >= sizeof(system_dir) ||
+	    sprintf_s(installed, sizeof(installed), "%s\\drivers\\usbip_stub.sys", system_dir) < 0) {
+		free(package);
+		return FALSE;
+	}
+	ha = CreateFileA(package, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	hb = CreateFileA(installed, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	free(package);
+	if (ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE) {
+		while (ReadFile(ha, a, sizeof(a), &na, NULL) &&
+		       ReadFile(hb, b, sizeof(b), &nb, NULL) && na == nb &&
+		       memcmp(a, b, na) == 0) {
+			if (na == 0) {
+				match = TRUE;
+				break;
+			}
+		}
+	}
+	if (ha != INVALID_HANDLE_VALUE)
+		CloseHandle(ha);
+	if (hb != INVALID_HANDLE_VALUE)
+		CloseHandle(hb);
+	return match;
+}
+
+static BOOL
 verify_binding(const char *id_inst, BOOL expect_stub)
 {
 	HDEVINFO	dev_info;
@@ -255,9 +301,23 @@ verify_binding(const char *id_inst, BOOL expect_stub)
 		err("device %s has unexpected driver service: %s", id_inst, service ? service : "<unknown>");
 		goto out;
 	}
-	if (CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0) != CR_SUCCESS) {
-		err("failed to query device state: %s", id_inst);
-		goto out;
+	/* PnP may replace the devnode during installation; locate it again. */
+	{
+		unsigned	retry;
+		CONFIGRET	cr = CR_NO_SUCH_DEVNODE;
+
+		for (retry = 0; retry < 20; retry++) {
+			cr = CM_Locate_DevNodeA(&data.DevInst, (DEVINSTID_A)id_inst, CM_LOCATE_DEVNODE_NORMAL);
+			if (cr == CR_SUCCESS)
+				cr = CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0);
+			if (cr == CR_SUCCESS && ((status & DN_STARTED) || (status & DN_HAS_PROBLEM)))
+				break;
+			Sleep(150);
+		}
+		if (cr != CR_SUCCESS) {
+			err("failed to query device state: %s (CR=0x%lx)", id_inst, cr);
+			goto out;
+		}
 	}
 	if ((status & DN_HAS_PROBLEM) && problem == CM_PROB_DISABLED) {
 		if (!set_device_state(dev_info, &data, DICS_ENABLE) ||
@@ -266,6 +326,10 @@ verify_binding(const char *id_inst, BOOL expect_stub)
 	}
 	if (!(status & DN_STARTED) || (status & DN_HAS_PROBLEM)) {
 		err("device %s: service %s, status 0x%lx, problem 0x%lx", id_inst, service, status, problem);
+		goto out;
+	}
+	if (expect_stub && !installed_stub_matches_package()) {
+		err("installed usbip_stub.sys differs from the current package; unbind old Stub devices and restart Windows before binding again");
 		goto out;
 	}
 	info("device %s: service %s started", id_inst, service);

@@ -34,6 +34,7 @@ typedef struct {
 	IO_STATUS_BLOCK	io_status;
 	cb_urb_done_t	cb_urb_done;
 	stub_res_t	*sres;
+	stub_pending_irp_t *pending;
 } safe_completion_t;
 
 static NTSTATUS
@@ -49,10 +50,12 @@ do_safe_completion(PDEVICE_OBJECT devobj, PIRP irp, PVOID ctx)
 	devstub = (usbip_stub_dev_t *)safe_completion->devobj->DeviceExtension;
 	del_pending_stub_res(devstub, safe_completion->sres);
 
-	safe_completion->cb_urb_done(devstub, irp->IoStatus.Status, safe_completion->purb, safe_completion->sres);
+	safe_completion->cb_urb_done(devstub,
+		safe_completion->sres->unlink_requested ? STATUS_CANCELLED : irp->IoStatus.Status,
+		safe_completion->purb, safe_completion->sres);
 
+	release_pending_irp(safe_completion->pending);
 	ExFreePoolWithTag(safe_completion, USBIP_STUB_POOL_TAG);
-	IoFreeIrp(irp);
 
 	return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -83,6 +86,15 @@ call_usbd_nb(usbip_stub_dev_t *devstub, PURB purb, cb_urb_done_t cb_urb_done, st
 		ExFreePoolWithTag(safe_completion, USBIP_STUB_POOL_TAG);
 		return STATUS_NO_MEMORY;
 	}
+	safe_completion->pending = ExAllocatePoolWithTag(NonPagedPool,
+		sizeof(stub_pending_irp_t), USBIP_STUB_POOL_TAG);
+	if (safe_completion->pending == NULL) {
+		IoFreeIrp(irp);
+		ExFreePoolWithTag(safe_completion, USBIP_STUB_POOL_TAG);
+		return STATUS_NO_MEMORY;
+	}
+	safe_completion->pending->irp = irp;
+	safe_completion->pending->refs = 1;
 
 	irpstack = IoGetNextIrpStackLocation(irp);
 	irpstack->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
@@ -92,7 +104,7 @@ call_usbd_nb(usbip_stub_dev_t *devstub, PURB purb, cb_urb_done_t cb_urb_done, st
 
 	IoSetCompletionRoutine(irp, do_safe_completion, safe_completion, TRUE, TRUE, TRUE);
 
-	add_pending_stub_res(devstub, sres, irp);
+	add_pending_stub_res(devstub, sres, safe_completion->pending);
 	DBGI(DBG_GENERAL, "call_usbd_nb: call_usbd_nb: %s\n", dbg_stub_res(sres, devstub));
 	status = IoCallDriver(devstub->next_stack_dev, irp);
 	DBGI(DBG_GENERAL, "call_usbd_nb: status = %s\n", dbg_ntstatus(status));
@@ -463,8 +475,8 @@ done_bulk_intr_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, s
 	if (!(transfer->TransferFlags & USBD_TRANSFER_DIRECTION_IN) && transfer->TransferBuffer != NULL)
 		ExFreePoolWithTag(transfer->TransferBuffer, USBIP_STUB_POOL_TAG);
 
-	if (status == STATUS_CANCELLED) {
-		/* cancelled. just drop it */
+	if (sres->unlink_requested) {
+		/* RET_UNLINK has already claimed this request. */
 		free_stub_res(sres);
 	}
 	else {
@@ -477,8 +489,8 @@ done_bulk_intr_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, s
 		else {
 			sres->data_len = 0;
 			sres->header.u.ret_submit.actual_length = 0;
-			sres->header.u.ret_submit.status = USBD_SUCCESS(purb->UrbHeader.Status) ?
-				-1 : to_usbip_status(purb->UrbHeader.Status);
+			sres->header.u.ret_submit.status = status == STATUS_CANCELLED ? -104 :
+				(USBD_SUCCESS(purb->UrbHeader.Status) ? -1 : to_usbip_status(purb->UrbHeader.Status));
 			DBGE(DBG_GENERAL, "bulk/interrupt failed: seq:%u ntstatus:0x%08lx usbd:0x%08lx\n",
 			     sres->header.base.seqnum, status, purb->UrbHeader.Status);
 		}
@@ -545,6 +557,9 @@ done_iso_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, stub_re
 
 	if (status == STATUS_CANCELLED) {
 		/* cancelled. just drop it */
+		if (!(purb->UrbIsochronousTransfer.TransferFlags & USBD_TRANSFER_DIRECTION_IN) &&
+		    purb->UrbIsochronousTransfer.TransferBuffer != NULL)
+			ExFreePoolWithTag(purb->UrbIsochronousTransfer.TransferBuffer, USBIP_STUB_POOL_TAG);
 		free_stub_res(sres);
 	}
 	else {

@@ -62,7 +62,8 @@ create_stub_res(unsigned int cmd, unsigned long seqnum, int err, PVOID data, int
 	}
 
 	RtlZeroMemory(&sres->header, sizeof(struct usbip_header));
-	sres->irp = NULL;
+	sres->pending_irp = NULL;
+	sres->unlink_requested = FALSE;
 	sres->header.base.command = cmd;
 	sres->header.base.seqnum = seqnum;
 	sres->data = data;
@@ -172,12 +173,12 @@ send_stub_res(usbip_stub_dev_t *devstub, PIRP irp_read, stub_res_t *sres)
 }
 
 void
-add_pending_stub_res(usbip_stub_dev_t *devstub, stub_res_t *sres, PIRP irp)
+add_pending_stub_res(usbip_stub_dev_t *devstub, stub_res_t *sres, stub_pending_irp_t *pending)
 {
 	KIRQL	oldirql;
 
 	KeAcquireSpinLock(&devstub->lock_stub_res, &oldirql);
-	sres->irp = irp;
+	sres->pending_irp = pending;
 	InsertTailList(&devstub->sres_head_pending, &sres->list);
 	KeReleaseSpinLock(&devstub->lock_stub_res, oldirql);
 }
@@ -190,8 +191,17 @@ del_pending_stub_res(usbip_stub_dev_t *devstub, stub_res_t *sres)
 	KeAcquireSpinLock(&devstub->lock_stub_res, &oldirql);
 	RemoveEntryList(&sres->list);
 	InitializeListHead(&sres->list);
-	sres->irp = NULL;
+	sres->pending_irp = NULL;
 	KeReleaseSpinLock(&devstub->lock_stub_res, oldirql);
+}
+
+void
+release_pending_irp(stub_pending_irp_t *pending)
+{
+	if (InterlockedDecrement(&pending->refs) == 0) {
+		IoFreeIrp(pending->irp);
+		ExFreePoolWithTag(pending, USBIP_STUB_POOL_TAG);
+	}
 }
 
 BOOLEAN
@@ -205,10 +215,17 @@ cancel_pending_stub_res(usbip_stub_dev_t *devstub, unsigned int seqnum)
 		stub_res_t	*sres;
 
 		sres = CONTAINING_RECORD(le, stub_res_t, list);
-		if (sres->header.base.seqnum == seqnum) {
-			PIRP	irp = sres->irp;
+		if (sres->header.base.seqnum == seqnum && !sres->unlink_requested) {
+			stub_pending_irp_t *pending = sres->pending_irp;
+
+			sres->unlink_requested = TRUE;
+			InterlockedIncrement(&pending->refs);
 			KeReleaseSpinLock(&devstub->lock_stub_res, oldirql);
-			return IoCancelIrp(irp);
+			/* Completion can run as soon as the lock is released. Keep the
+			 * IRP alive and suppress its submit reply if unlink won. */
+			IoCancelIrp(pending->irp);
+			release_pending_irp(pending);
+			return TRUE;
 		}
 	}
 	KeReleaseSpinLock(&devstub->lock_stub_res, oldirql);

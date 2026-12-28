@@ -112,6 +112,11 @@ stub_dispatch_ioctl(usbip_stub_dev_t *devstub, IRP *irp)
 		return process_get_devinfo(devstub, irp);
 	case IOCTL_USBIP_STUB_EXPORT:
 		return process_export(devstub, irp);
+	case IOCTL_USBIP_STUB_GET_BUILD:
+		if (irpStack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
+			return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0);
+		*(ULONG *)irp->AssociatedIrp.SystemBuffer = USBIP_STUB_BUILD_ID;
+		return complete_irp(irp, STATUS_SUCCESS, sizeof(ULONG));
 	default:
 		return pass_irp_down(devstub, irp, NULL, NULL);
 	}

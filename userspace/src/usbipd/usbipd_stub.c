@@ -86,6 +86,14 @@ static BOOL
 get_devinfo(HANDLE hdev, ioctl_usbip_stub_devinfo_t *devinfo)
 {
 	DWORD	len;
+	ULONG	build = 0;
+
+	if (!stub_ioctl(hdev, IOCTL_USBIP_STUB_GET_BUILD, &build, sizeof(build), &len) ||
+	    len != sizeof(build) || build != USBIP_STUB_BUILD_ID) {
+		err("running Stub build mismatch: expected 0x%08lx, got 0x%08lx; unbind, install the matching Stub and restart Windows",
+		    USBIP_STUB_BUILD_ID, build);
+		return FALSE;
+	}
 
 	if (!stub_ioctl(hdev, IOCTL_USBIP_STUB_GET_DEVINFO, devinfo, sizeof(*devinfo), &len)) {
 		err("get_devinfo: DeviceIoControl failed: err: 0x%lx", GetLastError());
