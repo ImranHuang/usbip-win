@@ -183,6 +183,7 @@ query_import_device(SOCKET sockfd, const char *busid, HANDLE *phdev, const char 
 	pluginfo = build_pluginfo(sockfd, devid);
 	if (pluginfo == NULL)
 		return ERR_GENERAL;
+	pluginfo->speed = (unsigned char)reply.udev.speed;
 
 	if (serial != NULL)
 		mbstowcs_s(NULL, pluginfo->wserial, MAX_VHCI_SERIAL_ID, serial, _TRUNCATE);

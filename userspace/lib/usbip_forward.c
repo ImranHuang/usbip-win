@@ -136,12 +136,15 @@ static void
 dump_usbip_header(struct usbip_header *hdr)
 {
 	char enabled[2];
+	SYSTEMTIME now;
 
 	if (GetEnvironmentVariableA("USBIP_TRACE_PDU", enabled, sizeof(enabled)) != 1 || enabled[0] != '1')
 		return;
 
-	dbg_to_file("DUMP: %s,seq:%u,devid:%x,dir:%s,ep:%x\n",
-		dbg_usbip_hdr_cmd(hdr->base.command), hdr->base.seqnum, hdr->base.devid, hdr->base.direction ? "in": "out", hdr->base.ep);
+	GetLocalTime(&now);
+	dbg_to_file("DUMP: %s,seq:%u,devid:%x,dir:%s,ep:%x,time:%02u:%02u:%02u.%03u\n",
+		dbg_usbip_hdr_cmd(hdr->base.command), hdr->base.seqnum, hdr->base.devid, hdr->base.direction ? "in": "out", hdr->base.ep,
+		now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
 
 	switch (hdr->base.command) {
 	case USBIP_CMD_SUBMIT:
@@ -608,8 +611,14 @@ read_dev(devbuf_t *rbuff, BOOL swap_req_write)
 	if (swap_req_write) {
 		if (iso_len > 0)
 			swap_iso_descs_endian((char *)(hdr + 1) + xfer_len, hdr->u.ret_submit.number_of_packets);
-		if (!rbuff->is_req)
+		if (!rbuff->is_req) {
+			if (hdr->base.command == USBIP_RET_SUBMIT && hdr->u.ret_submit.status != 0)
+				dbg("physical USB seq:%u result:%d NTSTATUS:0x%08x USBD:0x%08x",
+				    hdr->base.seqnum, hdr->u.ret_submit.status, hdr->base.devid, hdr->base.ep);
+			hdr->base.devid = 0;
+			hdr->base.ep = 0;
 			hdr->base.direction = USBIP_DIR_OUT; /* USB/IP wire reply field */
+		}
 		swap_usbip_header_endian(hdr, FALSE);
 	}
 

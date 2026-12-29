@@ -92,7 +92,39 @@ process_get_desc(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t *cs
 	}
 
 	len = csp->wLength;
-	if (descType == 0x22 || CSPKT_RECIPIENT(csp) != BMREQUEST_TO_DEVICE) {
+	if (descType == USB_STRING_DESCRIPTOR_TYPE && CSPKT_RECIPIENT(csp) == BMREQUEST_TO_DEVICE &&
+	    CSPKT_DESCRIPTOR_INDEX(csp) != 0) {
+		/* Read a complete string once; Windows commonly reads the header and
+		 * then the same string with its reported length. Preserve real bytes. */
+		UCHAR index = CSPKT_DESCRIPTOR_INDEX(csp);
+		if (devstub->string_length != 0 && devstub->string_index == index &&
+		    devstub->string_lang == csp->wIndex.W) {
+			len = min(len, devstub->string_length);
+			RtlCopyMemory(pdesc, devstub->string_descriptor, len);
+			res = TRUE;
+		}
+		else {
+			ULONG full_len = sizeof(devstub->string_descriptor);
+			PVOID full_desc = ExAllocatePoolWithTag(NonPagedPool, full_len, USBIP_STUB_POOL_TAG);
+			res = full_desc != NULL && get_usb_desc(devstub, descType, index, csp->wIndex.W, full_desc, &full_len);
+			if (res && full_len >= 2 && ((PUCHAR)full_desc)[1] == USB_STRING_DESCRIPTOR_TYPE &&
+			    ((PUCHAR)full_desc)[0] == full_len && !(full_len & 1)) {
+				RtlCopyMemory(devstub->string_descriptor, full_desc, full_len);
+				devstub->string_length = (UCHAR)full_len;
+				devstub->string_index = index;
+				devstub->string_lang = csp->wIndex.W;
+				len = min(len, full_len);
+				RtlCopyMemory(pdesc, full_desc, len);
+			}
+			else {
+				/* If the full read is unsupported, preserve the original request. */
+				res = get_usb_desc(devstub, descType, index, csp->wIndex.W, pdesc, &len);
+			}
+			if (full_desc != NULL)
+				ExFreePoolWithTag(full_desc, USBIP_STUB_POOL_TAG);
+		}
+	}
+	else if (descType == 0x22 || CSPKT_RECIPIENT(csp) != BMREQUEST_TO_DEVICE) {
 		/* NOTE: Try to tweak in a clumsy way.
 		 * Windows gives an USBD_STATUS_STALL_PID for non-designated descriptor
 		 * such as USBHID REPORT. With raw control transfer URB, it has no problem.
@@ -105,6 +137,10 @@ process_get_desc(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t *cs
 		if (descType == USB_STRING_DESCRIPTOR_TYPE)
 			idLang = csp->wIndex.W;
 		res = get_usb_desc(devstub, descType, CSPKT_DESCRIPTOR_INDEX(csp), idLang, pdesc, &len);
+	}
+	if (!res && CSPKT_RECIPIENT(csp) == BMREQUEST_TO_DEVICE) {
+		len = csp->wLength;
+		res = submit_control_transfer(devstub, csp, pdesc, &len);
 	}
 	if (!res) {
 		DBGW(DBG_READWRITE, "process_get_desc: failed to get descriptor\n");
@@ -173,6 +209,7 @@ process_set_feature(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t 
 static void
 process_select_conf(usbip_stub_dev_t *devstub, unsigned int seqnum, usb_cspkt_t *csp)
 {
+	devstub->string_length = 0;
 	if (select_usb_conf(devstub, csp->wValue.W))
 		reply_stub_req_hdr(devstub, USBIP_RET_SUBMIT, seqnum);
 	else
@@ -460,6 +497,8 @@ process_cmd_submit(usbip_stub_dev_t *devstub, PIRP irp, struct usbip_header *hdr
 {
 	PIO_STACK_LOCATION	irpstack = IoGetCurrentIrpStackLocation(irp);
 	LONG			length = hdr->u.cmd_submit.transfer_buffer_length;
+	devstub->last_urb_status = STATUS_SUCCESS;
+	devstub->last_usbd_status = USBD_STATUS_SUCCESS;
 
 	if (length < 0 || (!hdr->base.direction &&
 	    (ULONG)length > irpstack->Parameters.Write.Length - sizeof(*hdr))) {

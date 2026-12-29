@@ -144,6 +144,8 @@ call_usbd(usbip_stub_dev_t *devstub, PURB purb)
 	}
 
 	DBGI(DBG_GENERAL, "call_usbd: status = %s, usbd_status:%s\n", dbg_ntstatus(status), dbg_usbd_status(purb->UrbHeader.Status));
+	devstub->last_urb_status = status;
+	devstub->last_usbd_status = purb->UrbHeader.Status;
 	return status;
 }
 
@@ -491,6 +493,9 @@ done_bulk_intr_transfer(usbip_stub_dev_t *devstub, NTSTATUS status, PURB purb, s
 			sres->header.u.ret_submit.actual_length = 0;
 			sres->header.u.ret_submit.status = status == STATUS_CANCELLED ? -104 :
 				(USBD_SUCCESS(purb->UrbHeader.Status) ? -1 : to_usbip_status(purb->UrbHeader.Status));
+			/* These two fields are local diagnostics, stripped by usbipd. */
+			sres->header.base.devid = (ULONG)status;
+			sres->header.base.ep = (ULONG)purb->UrbHeader.Status;
 			DBGE(DBG_GENERAL, "bulk/interrupt failed: seq:%u ntstatus:0x%08lx usbd:0x%08lx\n",
 			     sres->header.base.seqnum, status, purb->UrbHeader.Status);
 		}

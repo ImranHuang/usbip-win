@@ -10,9 +10,14 @@
 #include "usbip_common.h"
 #include "usbip_stub_api.h"
 #include "usbip_setupdi.h"
+#include "usbip_proto.h"
 
 #include <winsock2.h>
 #include <stdlib.h>
+#include <cfgmgr32.h>
+#include <usbioctl.h>
+#include <usbiodef.h>
+#pragma comment(lib, "cfgmgr32.lib")
 
 typedef struct {
 	const char	*id_inst;
@@ -125,7 +130,7 @@ walker_get_id_inst(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t d
 }
 
 static char *
-get_devpath_from_devno(devno_t devno)
+get_devpath_from_devno(devno_t devno, char **id_inst)
 {
 	get_id_inst_ctx_t	ctx;
 	char	*devpath;
@@ -139,13 +144,72 @@ get_devpath_from_devno(devno_t devno)
 	}
 
 	devpath = get_device_path(ctx.id_inst);
-	free(ctx.id_inst);
+	*id_inst = ctx.id_inst;
 
 	return devpath;
 }
 
+/* Query the physical hub's port; bcdUSB alone does not describe link speed. */
+static UCHAR
+get_link_speed(const char *id_inst, USHORT vendor, USHORT product)
+{
+	DEVINST device, hub;
+	ULONG port = 0, size = sizeof(port), type, chars;
+	char hub_id[MAX_DEVICE_ID_LEN], *paths;
+	HANDLE handle;
+	BYTE buffer[sizeof(USB_NODE_CONNECTION_INFORMATION_EX) + 32 * sizeof(USB_PIPE_INFO)] = {0};
+	PUSB_NODE_CONNECTION_INFORMATION_EX info = (PUSB_NODE_CONNECTION_INFORMATION_EX)buffer;
+	USB_NODE_CONNECTION_INFORMATION_EX_V2 info_v2 = {0};
+	DWORD returned;
+	UCHAR speed = USB_SPEED_UNKNOWN;
+
+	if (CM_Locate_DevNodeA(&device, (DEVINSTID_A)id_inst, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+	    CM_Get_Parent(&hub, device, 0) != CR_SUCCESS ||
+	    CM_Get_DevNode_Registry_PropertyA(device, CM_DRP_ADDRESS, &type, &port, &size, 0) != CR_SUCCESS ||
+	    type != REG_DWORD || port == 0 ||
+	    CM_Get_Device_IDA(hub, hub_id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS ||
+	    CM_Get_Device_Interface_List_SizeA(&chars, (LPGUID)&GUID_DEVINTERFACE_USB_HUB, hub_id,
+	                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || chars <= 1)
+		return speed;
+	paths = malloc(chars);
+	if (paths == NULL)
+		return speed;
+	if (CM_Get_Device_Interface_ListA((LPGUID)&GUID_DEVINTERFACE_USB_HUB, hub_id, paths, chars,
+	                                 CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) {
+		free(paths);
+		return speed;
+	}
+	handle = CreateFileA(paths, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	free(paths);
+	if (handle == INVALID_HANDLE_VALUE)
+		return speed;
+	info->ConnectionIndex = port;
+	if (DeviceIoControl(handle, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, buffer, sizeof(buffer),
+	                    buffer, sizeof(buffer), &returned, NULL) &&
+	    info->ConnectionStatus == DeviceConnected &&
+	    info->DeviceDescriptor.idVendor == vendor && info->DeviceDescriptor.idProduct == product) {
+		switch (info->Speed) {
+		case UsbLowSpeed: speed = USB_SPEED_LOW; break;
+		case UsbFullSpeed: speed = USB_SPEED_FULL; break;
+		case UsbHighSpeed: speed = USB_SPEED_HIGH; break;
+		}
+		info_v2.ConnectionIndex = port;
+		info_v2.Length = sizeof(info_v2);
+		info_v2.SupportedUsbProtocols.Usb300 = 1;
+		if (DeviceIoControl(handle, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2, &info_v2, sizeof(info_v2),
+		                    &info_v2, sizeof(info_v2), &returned, NULL)) {
+			if (info_v2.Flags.DeviceIsOperatingAtSuperSpeedPlusOrHigher)
+				speed = USB_SPEED_SUPER_PLUS;
+			else if (info_v2.Flags.DeviceIsOperatingAtSuperSpeedOrHigher)
+				speed = USB_SPEED_SUPER;
+		}
+	}
+	CloseHandle(handle);
+	return speed;
+}
+
 static int
-open_stub_device(devno_t devno, const char *devpath, struct usbip_usb_device *pudev, HANDLE *phdev, BOOL exporting)
+open_stub_device(devno_t devno, const char *devpath, const char *id_inst, struct usbip_usb_device *pudev, HANDLE *phdev, BOOL exporting)
 {
 	HANDLE	hdev;
 	DWORD	len;
@@ -172,7 +236,13 @@ open_stub_device(devno_t devno, const char *devpath, struct usbip_usb_device *pu
 	snprintf(pudev->busid, USBIP_BUS_ID_SIZE, "1-%hhu", devno);
 	pudev->idVendor = devinfo.vendor;
 	pudev->idProduct = devinfo.product;
-	pudev->speed = devinfo.speed;
+	pudev->speed = get_link_speed(id_inst, devinfo.vendor, devinfo.product);
+	if (pudev->speed == USB_SPEED_UNKNOWN) {
+		dbg("busid %s: hub speed query failed, descriptor fallback %u", pudev->busid, devinfo.speed);
+		pudev->speed = devinfo.speed;
+	}
+	else
+		dbg("busid %s: physical hub link speed %u", pudev->busid, pudev->speed);
 	pudev->bDeviceClass = devinfo.class;
 	pudev->bDeviceSubClass = devinfo.subclass;
 	pudev->bDeviceProtocol = devinfo.protocol;
@@ -197,8 +267,8 @@ build_udev(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, st
 	if (id_inst == NULL)
 		return FALSE;
 	devpath = get_device_path(id_inst);
+	ret = open_stub_device(devno, devpath, id_inst, pudev, &hdev, FALSE);
 	free(id_inst);
-	ret = open_stub_device(devno, devpath, pudev, &hdev, FALSE);
 	free(devpath);
 	if (ret < 0)
 		return FALSE;
@@ -209,9 +279,11 @@ build_udev(HDEVINFO dev_info, PSP_DEVINFO_DATA pdev_info_data, devno_t devno, st
 int
 open_stub_dev(devno_t devno, struct usbip_usb_device *pudev, HANDLE *phdev)
 {
-	char	*devpath = get_devpath_from_devno(devno);
-	int	ret = open_stub_device(devno, devpath, pudev, phdev, TRUE);
+	char	*id_inst = NULL;
+	char	*devpath = get_devpath_from_devno(devno, &id_inst);
+	int	ret = open_stub_device(devno, devpath, id_inst, pudev, phdev, TRUE);
 
 	free(devpath);
+	free(id_inst);
 	return ret;
 }

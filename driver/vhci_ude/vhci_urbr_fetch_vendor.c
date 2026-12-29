@@ -17,6 +17,9 @@ fetch_urbr_vendor_or_class(PURB urb, struct usbip_header *hdr)
 		return status;
 	}
 	else {
+		if (hdr->u.ret_submit.actual_length < 0 ||
+		    (ULONG)hdr->u.ret_submit.actual_length > urb_vendor_class->TransferBufferLength)
+			return STATUS_INVALID_PARAMETER;
 		urb_vendor_class->TransferBufferLength = hdr->u.ret_submit.actual_length;
 	}
 	return STATUS_SUCCESS;

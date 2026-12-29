@@ -32,6 +32,14 @@ typedef struct {
 	UNICODE_STRING	interface_name;
 
 	USBD_HANDLE	hUSBD;
+	/* Synchronous submit status, copied into the local response for logging. */
+	NTSTATUS last_urb_status;
+	USBD_STATUS last_usbd_status;
+	/* Only one string is needed for the usual header/full descriptor read. */
+	USHORT string_lang;
+	UCHAR string_index;
+	UCHAR string_length;
+	UCHAR string_descriptor[255];
 
 	KSPIN_LOCK	lock_stub_res;
 	PIRP		irp_stub_read;

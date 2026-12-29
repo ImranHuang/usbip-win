@@ -137,6 +137,12 @@ fetch_urbr(purb_req_t urbr, struct usbip_header *hdr)
 			handle_urbr_error(urbr, hdr);
 
 		status = fetch_urbr_urb(urbr->u.urb.urb, hdr);
+		/* The host-controller queue runs at PASSIVE_LEVEL. Report the
+		 * actual completed byte count to the UDE class extension. */
+		if (status == STATUS_SUCCESS &&
+		    urbr->u.urb.urb->UrbHeader.Function != URB_FUNCTION_ISOCH_TRANSFER &&
+		    hdr->u.ret_submit.actual_length >= 0)
+			UdecxUrbSetBytesCompleted(urbr->req, (ULONG)hdr->u.ret_submit.actual_length);
 	}
 
 	TRD(WRITE, "Leave: %!STATUS!", status);

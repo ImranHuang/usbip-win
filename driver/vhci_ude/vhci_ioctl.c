@@ -2,6 +2,7 @@
 #include "vhci_ioctl.tmh"
 
 #include "usbip_vhci_api.h"
+#include "usbip_proto.h"
 
 NTSTATUS
 plugin_vusb(pctx_vhci_t vhci, WDFREQUEST req, pvhci_pluginfo_t pluginfo);
@@ -105,7 +106,7 @@ ioctl_get_imported_devices(WDFQUEUE queue, WDFREQUEST req, size_t outlen)
 }
 
 static NTSTATUS
-ioctl_plugin_vusb(WDFQUEUE queue, WDFREQUEST req, size_t inlen, size_t outlen)
+ioctl_plugin_vusb(WDFQUEUE queue, WDFREQUEST req, size_t inlen, size_t outlen, BOOLEAN use_speed)
 {
 	pctx_vhci_t	vhci;
 	pvhci_pluginfo_t	pluginfo;
@@ -133,6 +134,9 @@ ioctl_plugin_vusb(WDFQUEUE queue, WDFREQUEST req, size_t inlen, size_t outlen)
 	}
 	vhci = *TO_PVHCI(queue);
 
+	/* Older clients left this alignment byte uninitialized. */
+	if (!use_speed)
+		pluginfo->speed = USB_SPEED_UNKNOWN;
 	WdfRequestSetInformation(req, sizeof(vhci_pluginfo_t));
 	return plugin_vusb(vhci, req, pluginfo);
 }
@@ -203,7 +207,9 @@ io_device_control(_In_ WDFQUEUE queue, _In_ WDFREQUEST req,
 		status = ioctl_get_imported_devices(queue, req, outlen);
 		break;
 	case IOCTL_USBIP_VHCI_PLUGIN_HARDWARE:
-		status = ioctl_plugin_vusb(queue, req, inlen, outlen);
+	case IOCTL_USBIP_VHCI_PLUGIN_HARDWARE_V2:
+		status = ioctl_plugin_vusb(queue, req, inlen, outlen,
+		                          ioctl_code == IOCTL_USBIP_VHCI_PLUGIN_HARDWARE_V2);
 		break;
 	case IOCTL_USBIP_VHCI_UNPLUG_HARDWARE:
 		status = ioctl_plugout_vusb(queue, req, inlen);

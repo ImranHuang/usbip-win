@@ -75,6 +75,10 @@ setup_vusb(UDECXUSBDEVICE ude_usbdev, pvhci_pluginfo_t pluginfo)
 	}
 
 	setup_with_dsc_dev(vusb, (PUSB_DEVICE_DESCRIPTOR)pluginfo->dscr_dev);
+	if (pluginfo->speed == USB_SPEED_LOW || pluginfo->speed == USB_SPEED_FULL ||
+	    pluginfo->speed == USB_SPEED_HIGH || pluginfo->speed == USB_SPEED_SUPER ||
+	    pluginfo->speed == USB_SPEED_SUPER_PLUS)
+		vusb->dev_speed = pluginfo->speed;
 
 	if (!setup_with_dsc_conf(vusb, (PUSB_CONFIGURATION_DESCRIPTOR)pluginfo->dscr_conf)) {
 		TRE(PLUGIN, "failed to setup usb with configuration descritor");
@@ -244,8 +248,12 @@ static UDECX_USB_DEVICE_SPEED
 get_device_speed(pvhci_pluginfo_t pluginfo)
 {
 	unsigned short	bcdUSB = *(unsigned short *)(pluginfo->dscr_dev + 2);
+	unsigned int speed = pluginfo->speed;
+	if (speed != USB_SPEED_LOW && speed != USB_SPEED_FULL && speed != USB_SPEED_HIGH &&
+	    speed != USB_SPEED_SUPER && speed != USB_SPEED_SUPER_PLUS)
+		speed = get_usb_speed(bcdUSB);
 
-	switch (get_usb_speed(bcdUSB)) {
+	switch (speed) {
 	case USB_SPEED_LOW:
 		return UdecxUsbLowSpeed;
 	case USB_SPEED_FULL:

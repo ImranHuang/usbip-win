@@ -56,6 +56,7 @@ DEFINE_GUID(USBIP_NOTIFY_DEVICE_ARRIVAL_EVENT,
 #define IOCTL_USBIP_VHCI_SHUTDOWN_HARDWARE	USBIP_VHCI_IOCTL(0x2)
 #define IOCTL_USBIP_VHCI_GET_PORTS_STATUS	USBIP_VHCI_IOCTL(0x3)
 #define IOCTL_USBIP_VHCI_GET_IMPORTED_DEVICES	USBIP_VHCI_IOCTL(0x4)
+#define IOCTL_USBIP_VHCI_PLUGIN_HARDWARE_V2	USBIP_VHCI_IOCTL(0x5)
 
 #define MAX_VHCI_SERIAL_ID	127
 
@@ -65,6 +66,7 @@ typedef struct _vhci_pluginfo
 	unsigned long	size;
 	unsigned int	devid;
 	signed char	port;
+	unsigned char speed; /* USB/IP negotiated device speed (formerly alignment byte) */
 	wchar_t		wserial[MAX_VHCI_SERIAL_ID + 1];
 	unsigned char	dscr_dev[18];
 	/* variable length. It's a full-length configuration descriptor */

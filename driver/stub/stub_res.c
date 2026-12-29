@@ -323,8 +323,13 @@ reply_stub_req_err(usbip_stub_dev_t *devstub, unsigned int cmd, unsigned long se
 	stub_res_t	*sres;
 
 	sres = create_stub_res(cmd, seqnum, err, NULL, 0, 0, FALSE);
-	if (sres != NULL)
+	if (sres != NULL) {
+		if (cmd == USBIP_RET_SUBMIT && err != 0) {
+			sres->header.base.devid = (ULONG)devstub->last_urb_status;
+			sres->header.base.ep = (ULONG)devstub->last_usbd_status;
+		}
 		reply_stub_req(devstub, sres);
+	}
 }
 
 void

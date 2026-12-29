@@ -87,6 +87,7 @@ process_export(usbip_stub_dev_t *devstub, IRP *irp)
 	}
 
 	DBGI(DBG_IOCTL, "exporting: %s\n", dbg_devstub(devstub));
+	devstub->string_length = 0;
 
 	irp->IoStatus.Status = STATUS_SUCCESS;
 	IoCompleteRequest(irp, IO_NO_INCREMENT);

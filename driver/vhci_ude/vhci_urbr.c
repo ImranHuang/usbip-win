@@ -77,6 +77,12 @@ find_sent_urbr(pctx_vusb_t vusb, struct usbip_header *hdr)
 		purb_req_t	urbr;
 		urbr = CONTAINING_RECORD(le, urb_req_t, list_state);
 		if (urbr->seq_num == hdr->base.seqnum) {
+			/* Claim completion before releasing the lock. Cancellation may
+			 * otherwise free the request while its response is being copied. */
+			if (!unmark_cancelable_urbr(urbr)) {
+				WdfSpinLockRelease(vusb->spin_lock);
+				return NULL;
+			}
 			RemoveEntryListInit(&urbr->list_all);
 			RemoveEntryListInit(&urbr->list_state);
 			WdfSpinLockRelease(vusb->spin_lock);
